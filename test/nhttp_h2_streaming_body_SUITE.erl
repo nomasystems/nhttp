@@ -804,6 +804,7 @@ simplex_request_body_is_credited(_Config) ->
             {?H2_DEFAULT_WINDOW, ?H2_DEFAULT_WINDOW}, {credit(Frames, 0), credit(Frames, 1)}
         ),
         ok = nhttp_test_helpers:h2_send_data(Sock, 1, <<>>, true),
+        ?assertEqual([], ping_frames(Sock)),
         ?assertEqual({send, ok}, script(Worker, {send, <<"out">>})),
         ok = script_async(Worker, {return, ok}),
         ?assertEqual({data, 1, <<>>, fin}, await_frame(Sock, is_stream_end(1))),
