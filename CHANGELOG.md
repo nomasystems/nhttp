@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.5.0] - 2026-12-01
+
 ### Added
 
 - HTTP/2: `nhttp_stream:producer/3` accepts a producer of arity 2, `fun(SendChunk, RecvBody)`, that reads the request body of its stream while it sends the response. `RecvBody(Timeout)` returns `{data, Binary}`, `{fin, Trailers}`, `{abort, Reason}` or `timeout`. The connection credits the receive windows for a chunk when the producer takes it. `Reason` is `{peer_reset, ErrorCode}`, `body_too_large` or `closed`. New types `nhttp_stream:duplex_producer/0`, `recv_body_fun/0` and `producer_result/0`
