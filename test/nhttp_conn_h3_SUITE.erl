@@ -11,6 +11,9 @@
 -include_lib("stdlib/include/assert.hrl").
 
 -define(CLIENT_STREAM_WINDOW, 16384).
+-define(SERVER_STREAM_WINDOW, 4096).
+-define(LARGE_HEADER_COUNT, 4).
+-define(LARGE_HEADER_VALUE, 8000).
 -define(H3_NO_ERROR, 16#0100).
 -define(H3_STREAM_CREATION_ERROR, 16#0103).
 -define(RESERVED_UNI_STREAM_TYPE, 16#21).
@@ -43,6 +46,7 @@
     h3_empty_body_response/1,
     h3_all_methods/1,
     h3_handler_init_error/1,
+    h3_header_block_above_stream_window/1,
     h3_stream_iterator/1,
     h3_stream_iterator_fin_only/1,
     h3_reply_above_client_window/1,
@@ -113,7 +117,8 @@ groups() ->
             h3_multiple_streams,
             h3_empty_body_response,
             h3_all_methods,
-            h3_handler_init_error
+            h3_handler_init_error,
+            h3_header_block_above_stream_window
         ]},
         {h3_streaming, [sequence], [
             h3_stream_iterator,
@@ -338,6 +343,25 @@ h3_handler_init_error(Config) ->
         ok -> ok;
         {error, no_close} -> error(expected_connection_close)
     end.
+
+h3_header_block_above_stream_window(Config) ->
+    {_, _, Port} = start_h3_server(Config, #{
+        quic => #{transport => #{initial_max_stream_data_bidi_remote => ?SERVER_STREAM_WINDOW}}
+    }),
+    {QConn, H3} = connect_h3(Port),
+    Value = binary:copy(<<"h">>, ?LARGE_HEADER_VALUE),
+    Headers = [
+        {<<"x-large-", (integer_to_binary(N))/binary>>, Value}
+     || N <- lists:seq(1, ?LARGE_HEADER_COUNT)
+    ],
+    ?assert(?LARGE_HEADER_COUNT * ?LARGE_HEADER_VALUE > 2 * ?SERVER_STREAM_WINDOW),
+    {ok, StreamId} = nquic_ctx_driver:open_stream(QConn, #{type => bidi}),
+    {ok, H3_1, Actions} = nhttp_h3:send_headers(H3, StreamId, request_headers(Headers), fin),
+    ?assertEqual(ok, send_before_deadline(QConn, Actions)),
+    {ok, 200, _, Body, _H3_2} =
+        nhttp_h3_test_client:recv_response(QConn, H3_1, StreamId, ?RESPONSE_TIMEOUT_MS),
+    ?assertEqual(<<"Hello!">>, Body),
+    close_h3(QConn).
 
 %%%-----------------------------------------------------------------------------
 %%% STREAMING TESTS
@@ -1185,6 +1209,28 @@ h3_request(QConn, H3, Method, Path, Body) ->
 
 h3_request(QConn, H3, Method, Path, ExtraHeaders, Body) ->
     nhttp_h3_test_client:request(QConn, H3, Method, Path, ExtraHeaders, Body).
+
+request_headers(ExtraHeaders) ->
+    [
+        {<<":method">>, <<"GET">>},
+        {<<":path">>, <<"/hello">>},
+        {<<":scheme">>, <<"https">>},
+        {<<":authority">>, <<"localhost">>}
+        | ExtraHeaders
+    ].
+
+send_before_deadline(_QConn, []) ->
+    ok;
+send_before_deadline(QConn, [{send, StreamId, Data} | Rest]) ->
+    case nquic_ctx_driver:send(QConn, StreamId, Data, ?RESPONSE_TIMEOUT_MS) of
+        ok -> send_before_deadline(QConn, Rest);
+        {error, _} = Error -> Error
+    end;
+send_before_deadline(QConn, [{send_fin, StreamId, Data} | Rest]) ->
+    case nquic_ctx_driver:send_fin(QConn, StreamId, Data, ?RESPONSE_TIMEOUT_MS) of
+        ok -> send_before_deadline(QConn, Rest);
+        {error, _} = Error -> Error
+    end.
 
 %%%-----------------------------------------------------------------------------
 %%% UTILITY FUNCTIONS

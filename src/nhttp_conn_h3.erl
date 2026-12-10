@@ -1183,13 +1183,12 @@ the stream credit of the octets it reads until `release_read/3`, so the
 peer has at most one stream window in flight past what the handler took.
 """.
 -spec handle_stream_data_event(#state{}, nhttp_lib:stream_id()) -> #state{}.
-handle_stream_data_event(#state{h3_conn = H3} = State, StreamId) ->
+handle_stream_data_event(State, StreamId) ->
     case recv_stream(State#state.ctx, StreamId) of
         {ok, Data, IsFin, Ctx1} ->
             Fin = bool_to_fin(IsFin),
-            Held = nhttp_h3:buffered(H3, StreamId) + byte_size(Data),
             State1 = handle_stream_data(State#state{ctx = Ctx1}, StreamId, Data, Fin),
-            release_read(State1, StreamId, Held);
+            release_read(State1, StreamId, byte_size(Data));
         {error, _} ->
             State
     end.
@@ -1222,25 +1221,22 @@ recv_stream(Ctx, StreamId) ->
     nquic_lib:recv(Ctx, StreamId).
 
 -doc """
-Give back the stream credit of the `Held` octets of a request stream,
-except the octets that the codec buffers. The handler runs in this
-process, so it has returned from every body event of the read. nquic keeps
-its held count after STOP_SENDING, and a removed stream needs no credit.
+Give back the stream credit of the `Octets` that a request stream read.
+The handler runs in this process, so it has returned from every body event
+of the read. The octets of a partial HEADERS frame go back too. The codec
+bounds them by the field section size, and a header block larger than the
+stream window otherwise stalls. nquic keeps its held count after
+STOP_SENDING, and a removed stream needs no credit.
 """.
 -spec release_read(#state{}, nhttp_lib:stream_id(), non_neg_integer()) -> #state{}.
-release_read(#state{h3_conn = H3, ctx = Ctx} = State, StreamId, Held) when
-    ?IS_REQUEST_STREAM(StreamId)
+release_read(#state{ctx = Ctx} = State, StreamId, Octets) when
+    ?IS_REQUEST_STREAM(StreamId), Octets > 0
 ->
-    case Held - nhttp_h3:buffered(H3, StreamId) of
-        0 ->
-            State;
-        Octets ->
-            case nquic_lib:consume(Ctx, StreamId, Octets) of
-                {ok, Ctx1} -> State#state{ctx = Ctx1};
-                {error, stream_not_found} -> State
-            end
+    case nquic_lib:consume(Ctx, StreamId, Octets) of
+        {ok, Ctx1} -> State#state{ctx = Ctx1};
+        {error, stream_not_found} -> State
     end;
-release_read(State, _StreamId, _Held) ->
+release_read(State, _StreamId, _Octets) ->
     State.
 
 -doc """
