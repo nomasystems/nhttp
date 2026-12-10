@@ -8,9 +8,11 @@ Streaming `multipart/form-data` upload example with `nhttp_req_multipart`.
 `{accept_body, _, _}`. Each `{data, Chunk}` event goes through
 `nhttp_req_multipart:feed/2`, so the handler takes one chunk at a time and
 the connection keeps its backpressure. Each file part streams to its own
-file under `/tmp`. The name of the file never comes from the client. The
-open file closes on `{fin, _}`, on a decode error, and on `{abort, _}`. A
-failed or aborted upload deletes its files.
+file under `/tmp`. The name of the file never comes from the client. The name
+is random, and the file opens with `exclusive`, so an existing file is
+never written. The open file closes on `{fin, _}`, on a decode error, and on
+`{abort, _}`. A part with bad headers gets a 400, and a file error gets a
+500. A failed or aborted upload deletes its files.
 
 A field without a file name is kept in memory. The decoder limits
 (`max_parts`, `max_header_size`, `max_headers_count`) and `max_body_size`
@@ -34,10 +36,10 @@ curl -F title=report -F file=@somefile.bin http://localhost:8080/upload
 -type part() ::
     none
     | {field, binary(), iodata()}
-    | {file, binary(), file:io_device(), file:filename(), non_neg_integer()}.
+    | {file, binary(), file:io_device(), file:filename_all(), non_neg_integer()}.
 
 -type stored() ::
-    {field, binary(), binary()} | {file, binary(), file:filename(), non_neg_integer()}.
+    {field, binary(), binary()} | {file, binary(), file:filename_all(), non_neg_integer()}.
 
 -type body_state() :: #{
     reader := nhttp_req_multipart:reader(),
@@ -46,6 +48,11 @@ curl -F title=report -F file=@somefile.bin http://localhost:8080/upload
 }.
 
 -type state() :: #{multipart := nhttp_req_multipart:opts()}.
+
+-type upload_error() ::
+    {part, nhttp_form_data:part_error()} | {file, file:posix() | badarg | terminated}.
+
+-define(NAME_OCTETS, 16).
 
 -spec init(term()) -> {ok, state()}.
 init(_Args) ->
@@ -69,8 +76,13 @@ handle_request(_Req, State) ->
 handle_request_body(Event, #{reader := Reader} = Body, State) ->
     case nhttp_req_multipart:feed(Event, Reader) of
         {ok, Events, Reader1} ->
-            Body1 = lists:foldl(fun apply_event/2, Body#{reader := Reader1}, Events),
-            next(Event, Body1, State);
+            case apply_events(Events, Body#{reader := Reader1}) of
+                {ok, Body1} ->
+                    next(Event, Body1, State);
+                {error, Reason, Body1} ->
+                    ok = discard(Body1),
+                    {reply, upload_error_response(Reason), State}
+            end;
         {error, {aborted, Reason}} ->
             ok = discard(Body),
             {abort, Reason, State};
@@ -86,31 +98,55 @@ next({data, _Chunk}, Body, State) ->
 next({fin, _Trailers}, #{stored := Stored}, State) ->
     {reply, nhttp_resp:ok(summary(lists:reverse(Stored))), State}.
 
--spec apply_event(nhttp_req_multipart:event(), body_state()) -> body_state().
-apply_event({headers, Headers}, Body) ->
-    {ok, Info} = nhttp_form_data:part(Headers),
-    Body#{part := open_part(Info)};
-apply_event({body, Bin}, #{part := {field, Name, Acc}} = Body) ->
-    Body#{part := {field, Name, [Acc, binary:copy(Bin)]}};
-apply_event({body, Bin}, #{part := {file, Name, Fd, Path, Size}} = Body) ->
-    ok = file:write(Fd, Bin),
-    Body#{part := {file, Name, Fd, Path, Size + byte_size(Bin)}};
-apply_event(end_of_part, #{part := {field, Name, Acc}, stored := Stored} = Body) ->
-    Body#{part := none, stored := [{field, Name, iolist_to_binary(Acc)} | Stored]};
-apply_event(end_of_part, #{part := {file, Name, Fd, Path, Size}, stored := Stored} = Body) ->
-    ok = file:close(Fd),
-    Body#{part := none, stored := [{file, Name, Path, Size} | Stored]};
-apply_event(done, Body) ->
-    Body.
+-spec apply_events([nhttp_req_multipart:event()], body_state()) ->
+    {ok, body_state()} | {error, upload_error(), body_state()}.
+apply_events([], Body) ->
+    {ok, Body};
+apply_events([Event | Events], Body) ->
+    case apply_event(Event, Body) of
+        {ok, Body1} -> apply_events(Events, Body1);
+        {error, _Reason, _Body1} = Error -> Error
+    end.
 
--spec open_part(nhttp_form_data:part_info()) -> part().
-open_part(#{name := Name, filename := _ClientName}) ->
-    Unique = integer_to_list(erlang:unique_integer([positive, monotonic])),
-    Path = filename:join("/tmp", "nhttp-multipart-" ++ Unique ++ ".bin"),
-    {ok, Fd} = file:open(Path, [write, raw, binary]),
-    {file, Name, Fd, Path, 0};
-open_part(#{name := Name}) ->
-    {field, Name, []}.
+-spec apply_event(nhttp_req_multipart:event(), body_state()) ->
+    {ok, body_state()} | {error, upload_error(), body_state()}.
+apply_event({headers, Headers}, Body) ->
+    case nhttp_form_data:part(Headers) of
+        {ok, Info} -> open_part(Info, Body);
+        {error, Reason} -> {error, {part, Reason}, Body}
+    end;
+apply_event({body, Bin}, #{part := {field, Name, Acc}} = Body) ->
+    {ok, Body#{part := {field, Name, [Acc, binary:copy(Bin)]}}};
+apply_event({body, Bin}, #{part := {file, Name, Fd, Path, Size}} = Body) ->
+    case file:write(Fd, Bin) of
+        ok -> {ok, Body#{part := {file, Name, Fd, Path, Size + byte_size(Bin)}}};
+        {error, Reason} -> {error, {file, Reason}, Body}
+    end;
+apply_event(end_of_part, #{part := {field, Name, Acc}, stored := Stored} = Body) ->
+    {ok, Body#{part := none, stored := [{field, Name, iolist_to_binary(Acc)} | Stored]}};
+apply_event(end_of_part, #{part := {file, Name, Fd, Path, Size}, stored := Stored} = Body) ->
+    Body1 = Body#{part := none, stored := [{file, Name, Path, Size} | Stored]},
+    case file:close(Fd) of
+        ok -> {ok, Body1};
+        {error, Reason} -> {error, {file, Reason}, Body1}
+    end;
+apply_event(done, Body) ->
+    {ok, Body}.
+
+-spec open_part(nhttp_form_data:part_info(), body_state()) ->
+    {ok, body_state()} | {error, upload_error(), body_state()}.
+open_part(#{name := Name, filename := _ClientName}, Body) ->
+    Path = filename:join(<<"/tmp">>, <<"nhttp-multipart-", (random_name())/binary, ".bin">>),
+    case file:open(Path, [write, exclusive, raw, binary]) of
+        {ok, Fd} -> {ok, Body#{part := {file, Name, Fd, Path, 0}}};
+        {error, Reason} -> {error, {file, Reason}, Body}
+    end;
+open_part(#{name := Name}, Body) ->
+    {ok, Body#{part := {field, Name, []}}}.
+
+-spec random_name() -> binary().
+random_name() ->
+    binary:encode_hex(crypto:strong_rand_bytes(?NAME_OCTETS), lowercase).
 
 -spec discard(body_state()) -> ok.
 discard(#{part := Part, stored := Stored}) ->
@@ -123,14 +159,20 @@ close_part(none) ->
 close_part({field, _Name, _Acc}) ->
     ok;
 close_part({file, _Name, Fd, Path, _Size}) ->
-    ok = file:close(Fd),
-    ok = file:delete(Path).
+    ok = cleaned(file:close(Fd)),
+    cleaned(file:delete(Path)).
 
 -spec delete_stored(stored()) -> ok.
 delete_stored({field, _Name, _Value}) ->
     ok;
 delete_stored({file, _Name, Path, _Size}) ->
-    ok = file:delete(Path).
+    cleaned(file:delete(Path)).
+
+-spec cleaned(ok | {error, file:posix() | badarg | terminated}) -> ok.
+cleaned(ok) ->
+    ok;
+cleaned({error, Reason}) ->
+    logger:warning(#{what => multipart_cleanup_failed, reason => Reason}).
 
 -spec summary([stored()]) -> iodata().
 summary(Stored) ->
@@ -141,6 +183,12 @@ line({field, Name, Value}) ->
     [Name, <<" = ">>, integer_to_binary(byte_size(Value)), <<" bytes\n">>];
 line({file, Name, Path, Size}) ->
     [Name, <<" -> ">>, Path, <<" (">>, integer_to_binary(Size), <<" bytes)\n">>].
+
+-spec upload_error_response(upload_error()) -> nhttp:response().
+upload_error_response({part, _Reason}) ->
+    nhttp_resp:bad_request();
+upload_error_response({file, _Reason}) ->
+    nhttp_resp:internal_error().
 
 -spec error_response(nhttp_req_multipart:error()) -> nhttp:response().
 error_response(Error) ->
