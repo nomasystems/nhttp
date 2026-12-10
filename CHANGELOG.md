@@ -11,14 +11,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `nhttp_req_multipart`: decode a `multipart/*` request body into part events
 - `examples/multipart_handler.erl` and the `examples` profile
+- `nhttp_sse:comment/1` and the `nhttp_sse:error/0` type
 
 ### Changed
 
 - Requires nhttp_lib 2.3.0 and nquic 1.3.0
 - HTTP/3: a peer unidirectional stream of an unknown or reserved type gets STOP_SENDING(H3_STREAM_CREATION_ERROR)
+- Breaking: `nhttp_sse:event/2` and `id/1` return `{ok, iolist()} | {error, error()}`
 
 ### Fixed
 
+- `nhttp_sse` data lines end at CR and CRLF as well as LF
 - HTTP/3: a frame larger than the flow control window of the peer no longer stalls its stream
 - HTTP/3: a request body above `max_body_size` gets a 413 and STOP_SENDING(H3_NO_ERROR), not RESET_STREAM(H3_REQUEST_REJECTED)
 - HTTP/3: request body credit goes back when the handler takes the chunk, not on read

@@ -4,10 +4,9 @@
 -moduledoc """
 Server-Sent Events example built on `nhttp_sse` + `nhttp_stream:producer/3`.
 
-The producer fun runs in a dedicated worker and ticks every 500 ms,
-encoding each event with `nhttp_sse:event/2`. `SendChunk/1` returns
-`{error, closed}` when the client disconnects, which terminates the
-loop cleanly.
+The producer fun runs in a dedicated worker, ticks every 500 ms and
+encodes each event with `nhttp_sse:event/2`. `SendChunk/1` returns
+`{error, closed}` when the client disconnects, and the loop ends.
 
 ## Usage
 
@@ -36,15 +35,13 @@ handle_request(#{method := get, path := <<"/events">>}, State) ->
 handle_request(_Req, State) ->
     {reply, nhttp_resp:not_found(), State}.
 
--spec tick(nhttp_stream:send_chunk_fun(), non_neg_integer()) -> ok.
+-spec tick(nhttp_stream:send_chunk_fun(), non_neg_integer()) -> nhttp_stream:producer_result().
 tick(_SendChunk, ?TICK_COUNT) ->
     ok;
 tick(SendChunk, N) ->
-    Event = nhttp_sse:event(<<"tick">>, integer_to_binary(N)),
-    case SendChunk(Event) of
-        ok ->
-            timer:sleep(?TICK_INTERVAL_MS),
-            tick(SendChunk, N + 1);
-        {error, _} ->
-            ok
+    maybe
+        {ok, Event} ?= nhttp_sse:event(<<"tick">>, integer_to_binary(N)),
+        ok ?= SendChunk(Event),
+        timer:sleep(?TICK_INTERVAL_MS),
+        tick(SendChunk, N + 1)
     end.
