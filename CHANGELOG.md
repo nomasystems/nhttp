@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `nhttp_req_multipart`: decode a `multipart/*` request body into part events
+- `examples/multipart_handler.erl` and the `examples` profile
+
 ### Changed
 
 - Requires nhttp_lib 2.3.0 and nquic 1.3.0

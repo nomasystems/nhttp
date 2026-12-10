@@ -106,6 +106,17 @@ gated on handler acknowledgement of the previous chunk. The configured
 `max_body_size` remains a hard upper bound regardless of handler
 willingness.
 
+## Multipart bodies
+
+`nhttp_req_multipart` turns the body events of a `multipart/*` request
+into part events. Make its options one time with
+`nhttp_req_multipart:opts/1`. In `handle_request/2`, make a reader with
+`nhttp_req_multipart:new/2` and return it as the body state. In
+`handle_request_body/3`, give each event to `nhttp_req_multipart:feed/2`.
+The reader decodes one event for each call, so the backpressure above
+stays in place. `nhttp_req_multipart:status/1` gives the status for an
+error. `examples/multipart_handler.erl` writes each file part to a file.
+
 ## Example Handler (WebSocket, async)
 
 The WebSocket surface is split across four optional callbacks:
