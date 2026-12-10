@@ -18,6 +18,8 @@ Reuses the transport-agnostic `nhttp_h1_ws_async_handler` test handler.
 -define(SMALL_WINDOW, 64).
 -define(BLOCKED_FRAME, 100).
 -define(BLOCKED_FRAMES, 5).
+-define(INBOUND_FRAME, 16384).
+-define(INBOUND_FRAMES, 128).
 
 -export([
     all/0,
@@ -50,7 +52,8 @@ Reuses the transport-agnostic `nhttp_h1_ws_async_handler` test handler.
     plain_open_no_opts/1,
     handler_reply_close/1,
     handler_reply_invalid_close/1,
-    ws_h3_blocked_send_in_order/1
+    ws_h3_blocked_send_in_order/1,
+    inbound_beyond_stream_window/1
 ]).
 
 %%%-----------------------------------------------------------------------------
@@ -84,7 +87,8 @@ groups() ->
             plain_open_no_opts,
             handler_reply_close,
             handler_reply_invalid_close,
-            ws_h3_blocked_send_in_order
+            ws_h3_blocked_send_in_order,
+            inbound_beyond_stream_window
         ]}
     ].
 
@@ -122,6 +126,18 @@ frame_echo_text(Config) ->
     Ctx = setup_ws(Config, echo),
     ok = h3_ws_send_frame(Ctx, {text, <<"hello">>}),
     ?assertEqual({text, <<"hello">>}, h3_ws_recv_frame(Ctx)),
+    teardown_ws(Ctx).
+
+inbound_beyond_stream_window(Config) ->
+    Ctx = setup_ws(Config, echo),
+    Payload = binary:copy(<<"w">>, ?INBOUND_FRAME),
+    [
+        begin
+            ok = h3_ws_send_frame(Ctx, {binary, Payload}),
+            ?assertEqual({binary, Payload}, h3_ws_recv_frame(Ctx))
+        end
+     || _ <- lists:seq(1, ?INBOUND_FRAMES)
+    ],
     teardown_ws(Ctx).
 
 frame_echo_binary(Config) ->

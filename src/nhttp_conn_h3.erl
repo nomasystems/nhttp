@@ -83,6 +83,7 @@
 %% LOCAL MACROS
 %%%-----------------------------------------------------------------------------
 -define(MAX_DRAIN_PACKETS, 64).
+-define(IS_REQUEST_STREAM(StreamId), StreamId band 3 =:= 0).
 -type offer_result() :: {sent | stashed, #state{}} | {error, send_error(), #state{}}.
 
 %%%-----------------------------------------------------------------------------
@@ -1131,12 +1132,19 @@ handle_stream_data(#state{h3_conn = H3} = State, StreamId, Data, Fin) ->
             reset_stream(State, SId, h3_error_to_code(Code))
     end.
 
+-doc """
+Read `StreamId` and give its octets to the codec. A request stream holds
+the stream credit of the octets it reads until `release_read/3`, so the
+peer has at most one stream window in flight past what the handler took.
+""".
 -spec handle_stream_data_event(#state{}, nhttp_lib:stream_id()) -> #state{}.
-handle_stream_data_event(State, StreamId) ->
-    case nquic_lib:recv(State#state.ctx, StreamId) of
+handle_stream_data_event(#state{h3_conn = H3} = State, StreamId) ->
+    case recv_stream(State#state.ctx, StreamId) of
         {ok, Data, IsFin, Ctx1} ->
             Fin = bool_to_fin(IsFin),
-            handle_stream_data(State#state{ctx = Ctx1}, StreamId, Data, Fin);
+            Held = nhttp_h3:buffered(H3, StreamId) + byte_size(Data),
+            State1 = handle_stream_data(State#state{ctx = Ctx1}, StreamId, Data, Fin),
+            release_read(State1, StreamId, Held);
         {error, _} ->
             State
     end.
@@ -1159,6 +1167,36 @@ handle_stream_reset(State, StreamId, ErrorCode) ->
     ),
     State1 = State#state{h3_conn = NewH3},
     handle_h3_events(State1, Events).
+
+-spec recv_stream(nquic:ctx(), nhttp_lib:stream_id()) ->
+    {ok, binary(), boolean(), nquic:ctx()}
+    | {error, no_data | stream_not_found | nquic_error:error_reason()}.
+recv_stream(Ctx, StreamId) when ?IS_REQUEST_STREAM(StreamId) ->
+    nquic_lib:recv(Ctx, StreamId, #{stream_credit => on_consume});
+recv_stream(Ctx, StreamId) ->
+    nquic_lib:recv(Ctx, StreamId).
+
+-doc """
+Give back the stream credit of the `Held` octets of a request stream,
+except the octets that the codec buffers. The handler runs in this
+process, so it has returned from every body event of the read. nquic keeps
+its held count after STOP_SENDING, and a removed stream needs no credit.
+""".
+-spec release_read(#state{}, nhttp_lib:stream_id(), non_neg_integer()) -> #state{}.
+release_read(#state{h3_conn = H3, ctx = Ctx} = State, StreamId, Held) when
+    ?IS_REQUEST_STREAM(StreamId)
+->
+    case Held - nhttp_h3:buffered(H3, StreamId) of
+        0 ->
+            State;
+        Octets ->
+            case nquic_lib:consume(Ctx, StreamId, Octets) of
+                {ok, Ctx1} -> State#state{ctx = Ctx1};
+                {error, stream_not_found} -> State
+            end
+    end;
+release_read(State, _StreamId, _Held) ->
+    State.
 
 -doc """
 Stop a peer unidirectional stream that the codec starts to ignore, an
