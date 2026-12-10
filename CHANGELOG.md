@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `nhttp_req_multipart`: decode a `multipart/*` request body into part events
+- `examples/multipart_handler.erl` and the `examples` profile
+
 ### Changed
 
 - Requires nhttp_lib 2.3.0 and nquic 1.3.0
@@ -16,6 +21,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - HTTP/3: a frame larger than the flow control window of the peer no longer stalls its stream
 - HTTP/3: a request body above `max_body_size` gets a 413 and STOP_SENDING(H3_NO_ERROR), not RESET_STREAM(H3_REQUEST_REJECTED)
+- HTTP/3: request body credit goes back when the handler takes the chunk, not on read
+- HTTP/3: a request body that the handler does not take gets STOP_SENDING, except under a streaming response
 
 ## [1.5.0] - 2026-12-01
 

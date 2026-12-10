@@ -83,6 +83,7 @@
 %% LOCAL MACROS
 %%%-----------------------------------------------------------------------------
 -define(MAX_DRAIN_PACKETS, 64).
+-define(IS_REQUEST_STREAM(StreamId), StreamId band 3 =:= 0).
 -type offer_result() :: {sent | stashed, #state{}} | {error, send_error(), #state{}}.
 
 %%%-----------------------------------------------------------------------------
@@ -716,6 +717,10 @@ apply_body_event_result(
         undefined ->
             State#state{handler_state = NewHState}
     end;
+apply_body_event_result(State, StreamId, Request, ReqSpan, {data, _}, Result) ->
+    State1 = apply_h3_request_result(State, StreamId, Request, ReqSpan, Result),
+    State2 = end_body_phase(State1, StreamId),
+    stop_untaken_body(State2, StreamId, Result);
 apply_body_event_result(State, StreamId, Request, ReqSpan, _Event, Result) ->
     State1 = apply_h3_request_result(State, StreamId, Request, ReqSpan, Result),
     maybe_remove_stream_after_terminal(State1, StreamId).
@@ -824,7 +829,22 @@ dispatch_streaming_request_validated(
     State1 = State#state{h3_streams = Streams#{StreamId => Stream}},
     Result = nhttp_handler:safe_handle_request(Handler, Request, HState),
     State2 = apply_h3_request_result(State1, StreamId, Request, ReqSpan, Result),
-    maybe_remove_stream_after_terminal(State2, StreamId).
+    State3 = maybe_remove_stream_after_terminal(State2, StreamId),
+    stop_untaken_body(State3, StreamId, Result).
+
+-doc """
+Remove a request stream whose handler ended the body phase before the body
+ended. Later DATA and a peer reset of the stream then reach no handler. A
+producer response keeps its stream.
+""".
+-spec end_body_phase(#state{}, nhttp_lib:stream_id()) -> #state{}.
+end_body_phase(#state{h3_streams = Streams} = State, StreamId) ->
+    case maps:get(StreamId, Streams, undefined) of
+        #h3_stream{type = http} -> State#state{h3_streams = maps:remove(StreamId, Streams)};
+        #h3_stream{type = push} -> State;
+        #h3_stream{type = websocket} -> State;
+        undefined -> State
+    end.
 
 -doc """
 Answer a request that exceeds a limit. A body that is too large gets a
@@ -862,6 +882,32 @@ reset_stream_with_handler(#state{h3_streams = Streams} = State, StreamId, NewHSt
         handler_state = NewHState,
         h3_streams = maps:remove(StreamId, Streams)
     }.
+
+-doc """
+Stop reading a request body that the handler does not take (RFC 9114
+Section 4.1). After a complete response the code is H3_NO_ERROR. After a
+reset it is the code of the reset. A streaming response does not stop the
+body, because nhttp ends the producer when the peer resets its side.
+""".
+-spec stop_untaken_body(
+    #state{},
+    nhttp_lib:stream_id(),
+    nhttp_handler:request_result(term()) | nhttp_handler:handler_exception()
+) -> #state{}.
+stop_untaken_body(State, _StreamId, {accept_body, _BodyState, _NewHState}) ->
+    State;
+stop_untaken_body(State, _StreamId, {stream, _Spec, _NewHState}) ->
+    State;
+stop_untaken_body(State, StreamId, {reply, _Response, _NewHState}) ->
+    stop_sending(State, StreamId, h3_error_to_code(h3_no_error));
+stop_untaken_body(State, StreamId, {upgrade, websocket, _NewHState}) ->
+    stop_sending(State, StreamId, h3_error_to_code(h3_internal_error));
+stop_untaken_body(State, StreamId, {upgrade, websocket, _SessionOpts, _NewHState}) ->
+    stop_sending(State, StreamId, h3_error_to_code(h3_internal_error));
+stop_untaken_body(State, StreamId, {abort, _Reason, _NewHState}) ->
+    stop_sending(State, StreamId, h3_error_to_code(h3_internal_error));
+stop_untaken_body(State, StreamId, {nhttp_handler_exception, _Class, _Reason}) ->
+    stop_sending(State, StreamId, h3_error_to_code(h3_internal_error)).
 
 %%%-----------------------------------------------------------------------------
 %% INTERNAL FUNCTIONS - ERROR CODES
@@ -1131,12 +1177,18 @@ handle_stream_data(#state{h3_conn = H3} = State, StreamId, Data, Fin) ->
             reset_stream(State, SId, h3_error_to_code(Code))
     end.
 
+-doc """
+Read `StreamId` and give its octets to the codec. A request stream holds
+the stream credit of the octets it reads until `release_read/3`, so the
+peer has at most one stream window in flight past what the handler took.
+""".
 -spec handle_stream_data_event(#state{}, nhttp_lib:stream_id()) -> #state{}.
 handle_stream_data_event(State, StreamId) ->
-    case nquic_lib:recv(State#state.ctx, StreamId) of
+    case recv_stream(State#state.ctx, StreamId) of
         {ok, Data, IsFin, Ctx1} ->
             Fin = bool_to_fin(IsFin),
-            handle_stream_data(State#state{ctx = Ctx1}, StreamId, Data, Fin);
+            State1 = handle_stream_data(State#state{ctx = Ctx1}, StreamId, Data, Fin),
+            release_read(State1, StreamId, byte_size(Data));
         {error, _} ->
             State
     end.
@@ -1159,6 +1211,33 @@ handle_stream_reset(State, StreamId, ErrorCode) ->
     ),
     State1 = State#state{h3_conn = NewH3},
     handle_h3_events(State1, Events).
+
+-spec recv_stream(nquic:ctx(), nhttp_lib:stream_id()) ->
+    {ok, binary(), boolean(), nquic:ctx()}
+    | {error, no_data | stream_not_found | nquic_error:error_reason()}.
+recv_stream(Ctx, StreamId) when ?IS_REQUEST_STREAM(StreamId) ->
+    nquic_lib:recv(Ctx, StreamId, #{stream_credit => on_consume});
+recv_stream(Ctx, StreamId) ->
+    nquic_lib:recv(Ctx, StreamId).
+
+-doc """
+Give back the stream credit of the `Octets` that a request stream read.
+The handler runs in this process, so it has returned from every body event
+of the read. The octets of a partial HEADERS frame go back too. The codec
+bounds them by the field section size, and a header block larger than the
+stream window otherwise stalls. nquic keeps its held count after
+STOP_SENDING, and a removed stream needs no credit.
+""".
+-spec release_read(#state{}, nhttp_lib:stream_id(), non_neg_integer()) -> #state{}.
+release_read(#state{ctx = Ctx} = State, StreamId, Octets) when
+    ?IS_REQUEST_STREAM(StreamId), Octets > 0
+->
+    case nquic_lib:consume(Ctx, StreamId, Octets) of
+        {ok, Ctx1} -> State#state{ctx = Ctx1};
+        {error, stream_not_found} -> State
+    end;
+release_read(State, _StreamId, _Octets) ->
+    State.
 
 -doc """
 Stop a peer unidirectional stream that the codec starts to ignore, an

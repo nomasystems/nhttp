@@ -68,7 +68,6 @@
 -define(H2_FRAME_PING, 6).
 -define(H2_DEFAULT_WINDOW, 65535).
 -define(H2_DEFAULT_FRAME, 16384).
--define(FRAME_TIMEOUT, 2000).
 -define(SMALL_WINDOW, 10).
 
 -behaviour(nhttp_handler).
@@ -567,7 +566,7 @@ duplex_ping_pong_from_body_phase(_Config) ->
         ok = nhttp_test_helpers:h2_send_data(Sock, 1, <<"first">>, false),
         Worker = probe_pid({data, <<"first">>}),
         ?assertEqual(producer, probe_event(Worker)),
-        {headers, 1, _, nofin} = await_frame(Sock, is_headers(1)),
+        {headers, 1, _, nofin} = nhttp_test_helpers:h2_await_frame(Sock, is_headers(1)),
         ok = ping_pong(Sock, 1, Worker, 4),
         ok = end_request_then_response(Sock, 1, Worker),
         ok = await_conn_idle(Server)
@@ -580,9 +579,11 @@ duplex_on_complete_request(_Config) ->
         MRef = erlang:monitor(process, Worker),
         ?assertEqual({recv, {fin, []}}, script(Worker, {recv, ?PROBE_TIMEOUT})),
         ?assertEqual({send, ok}, script(Worker, {send, <<"only">>})),
-        ?assertEqual({data, 1, <<"only">>, nofin}, await_frame(Sock, is_data(1))),
+        ?assertEqual(
+            {data, 1, <<"only">>, nofin}, nhttp_test_helpers:h2_await_frame(Sock, is_data(1))
+        ),
         ok = script_async(Worker, {return, ok}),
-        ?assertEqual({data, 1, <<>>, fin}, await_frame(Sock, is_data(1))),
+        ?assertEqual({data, 1, <<>>, fin}, nhttp_test_helpers:h2_await_frame(Sock, is_data(1))),
         ok = await_down(MRef, Worker),
         ?assertEqual([], [F || {rst_stream, 1, _} = F <- ping_frames(Sock)]),
         ok = await_conn_idle(Server)
@@ -634,7 +635,10 @@ duplex_no_read_no_credit(_Config) ->
         Quiet = ping_frames(Sock),
         ?assertEqual({0, 0}, {credit(Quiet, 0), credit(Quiet, 1)}),
         ?assertEqual({recv, {data, First}}, script(Worker, {recv, ?PROBE_TIMEOUT})),
-        Credit = [await_frame(Sock, fun is_window_update/1) || _ <- [connection, stream]],
+        Credit = [
+            nhttp_test_helpers:h2_await_frame(Sock, fun is_window_update/1)
+         || _ <- [connection, stream]
+        ],
         ?assertEqual(
             [{window_update, 0, byte_size(First)}, {window_update, 1, byte_size(First)}],
             lists:sort(Credit)
@@ -654,14 +658,14 @@ duplex_send_blocks_reads_kept(_Config) ->
         MRef = erlang:monitor(process, Worker),
         ok = script_async(Worker, {send, binary:copy(<<"r">>, 2 * ?SMALL_WINDOW)}),
         Half = binary:copy(<<"r">>, ?SMALL_WINDOW),
-        ?assertEqual({data, 1, Half, nofin}, await_frame(Sock, is_data(1))),
+        ?assertEqual({data, 1, Half, nofin}, nhttp_test_helpers:h2_await_frame(Sock, is_data(1))),
         Chunks = [<<"one">>, <<"two">>, <<"three">>],
         ok = send_open_data(Sock, 1, Chunks),
         _ = ping_frames(Sock),
         ok = no_probe_event(Worker),
         ok = nhttp_test_helpers:h2_send_window_update(Sock, 1, ?SMALL_WINDOW),
         ?assertEqual({send, ok}, probe_event(Worker)),
-        ?assertEqual({data, 1, Half, nofin}, await_frame(Sock, is_data(1))),
+        ?assertEqual({data, 1, Half, nofin}, nhttp_test_helpers:h2_await_frame(Sock, is_data(1))),
         ?assertEqual(
             [{recv, {data, C}} || C <- Chunks],
             [script(Worker, {recv, ?PROBE_TIMEOUT}) || _ <- Chunks]
@@ -693,7 +697,7 @@ duplex_reset_in_send(_Config) ->
         Worker = open_duplex(Sock, 1, <<"/duplex">>),
         MRef = erlang:monitor(process, Worker),
         ok = script_async(Worker, {send, binary:copy(<<"r">>, 2 * ?SMALL_WINDOW)}),
-        {data, 1, _, nofin} = await_frame(Sock, is_data(1)),
+        {data, 1, _, nofin} = nhttp_test_helpers:h2_await_frame(Sock, is_data(1)),
         ok = nhttp_test_helpers:h2_send_rst_stream(Sock, 1, ?H2_CANCEL),
         ?assertEqual({send, {error, closed}}, probe_event(Worker)),
         ?assertEqual({recv, {abort, {peer_reset, cancel}}}, script(Worker, {recv, 0})),
@@ -727,7 +731,8 @@ duplex_body_too_large(_Config) ->
         ?assertEqual({recv, {data, <<"12345">>}}, script(Worker, {recv, ?PROBE_TIMEOUT})),
         ok = nhttp_test_helpers:h2_send_data(Sock, 1, <<"6789012345">>, false),
         ?assertEqual(
-            {rst_stream, 1, ?H2_INTERNAL_ERROR}, await_frame(Sock, is_stream_end(1))
+            {rst_stream, 1, ?H2_INTERNAL_ERROR},
+            nhttp_test_helpers:h2_await_frame(Sock, is_stream_end(1))
         ),
         ?assertEqual({recv, {abort, body_too_large}}, script(Worker, {recv, ?PROBE_TIMEOUT})),
         ?assertEqual({send, {error, closed}}, script(Worker, {send, <<"late">>})),
@@ -797,7 +802,7 @@ simplex_request_body_is_credited(_Config) ->
         ok = open_stream(Sock, 1, <<"/simplex">>),
         Worker = probe_pid(producer),
         MRef = erlang:monitor(process, Worker),
-        {headers, 1, _, nofin} = await_frame(Sock, is_headers(1)),
+        {headers, 1, _, nofin} = nhttp_test_helpers:h2_await_frame(Sock, is_headers(1)),
         ok = send_open_data(Sock, 1, window_chunks()),
         Frames = ping_frames(Sock),
         ?assertEqual(
@@ -807,7 +812,9 @@ simplex_request_body_is_credited(_Config) ->
         ?assertEqual([], ping_frames(Sock)),
         ?assertEqual({send, ok}, script(Worker, {send, <<"out">>})),
         ok = script_async(Worker, {return, ok}),
-        ?assertEqual({data, 1, <<>>, fin}, await_frame(Sock, is_stream_end(1))),
+        ?assertEqual(
+            {data, 1, <<>>, fin}, nhttp_test_helpers:h2_await_frame(Sock, is_stream_end(1))
+        ),
         ok = await_down(MRef, Worker),
         ?assertEqual([], [F || {rst_stream, 1, _} = F <- ping_frames(Sock)]),
         ok = await_conn_idle(Server)
@@ -819,8 +826,12 @@ simplex_response_end_resets_open_request(_Config) ->
         Worker = probe_pid(producer),
         MRef = erlang:monitor(process, Worker),
         ok = script_async(Worker, {return, ok}),
-        ?assertEqual({data, 1, <<>>, fin}, await_frame(Sock, is_stream_end(1))),
-        ?assertEqual({rst_stream, 1, ?H2_NO_ERROR}, await_frame(Sock, is_rst_stream(1))),
+        ?assertEqual(
+            {data, 1, <<>>, fin}, nhttp_test_helpers:h2_await_frame(Sock, is_stream_end(1))
+        ),
+        ?assertEqual(
+            {rst_stream, 1, ?H2_NO_ERROR}, nhttp_test_helpers:h2_await_frame(Sock, is_rst_stream(1))
+        ),
         ok = await_down(MRef, Worker),
         ok = await_conn_idle(Server)
     end).
@@ -955,7 +966,7 @@ open_stream(Sock, StreamId, Path) ->
 open_duplex(Sock, StreamId, Path) ->
     ok = open_stream(Sock, StreamId, Path),
     Worker = probe_pid(producer),
-    {headers, StreamId, _, nofin} = await_frame(Sock, is_headers(StreamId)),
+    {headers, StreamId, _, nofin} = nhttp_test_helpers:h2_await_frame(Sock, is_headers(StreamId)),
     Worker.
 
 ping_pong(_Sock, _StreamId, _Worker, 0) ->
@@ -966,7 +977,9 @@ ping_pong(Sock, StreamId, Worker, Round) ->
     ok = nhttp_test_helpers:h2_send_data(Sock, StreamId, Ping, false),
     ?assertEqual({recv, {data, Ping}}, script(Worker, {recv, ?PROBE_TIMEOUT})),
     ?assertEqual({send, ok}, script(Worker, {send, Pong})),
-    ?assertEqual({data, StreamId, Pong, nofin}, await_frame(Sock, is_data(StreamId))),
+    ?assertEqual(
+        {data, StreamId, Pong, nofin}, nhttp_test_helpers:h2_await_frame(Sock, is_data(StreamId))
+    ),
     ping_pong(Sock, StreamId, Worker, Round - 1).
 
 end_request_then_response(Sock, StreamId, Worker) ->
@@ -976,7 +989,7 @@ end_request_then_response(Sock, StreamId, Worker) ->
     ?assertEqual({recv, {fin, []}}, script(Worker, {recv, ?PROBE_TIMEOUT})),
     ?assertEqual({recv, {fin, []}}, script(Worker, {recv, 0})),
     ok = script_async(Worker, {return, {trailers, [{<<"x-status">>, <<"0">>}]}}),
-    {headers, StreamId, _, fin} = await_frame(Sock, is_headers(StreamId)),
+    {headers, StreamId, _, fin} = nhttp_test_helpers:h2_await_frame(Sock, is_headers(StreamId)),
     await_down(MRef, Worker).
 
 script(Worker, Step) ->
@@ -1008,25 +1021,6 @@ window_chunks() ->
 credit(Frames, StreamId) ->
     lists:sum([Inc || {window_update, Id, Inc} <- Frames, Id =:= StreamId]).
 
-recv_frame(Sock) ->
-    {ok, <<Len:24, _/binary>> = Head} = ssl:recv(Sock, 9, ?FRAME_TIMEOUT),
-    Payload = recv_payload(Sock, Len),
-    {[Frame], <<>>} = nhttp_test_helpers:decode_h2_frames(<<Head/binary, Payload/binary>>),
-    Frame.
-
-recv_payload(_Sock, 0) ->
-    <<>>;
-recv_payload(Sock, Len) ->
-    {ok, Payload} = ssl:recv(Sock, Len, ?FRAME_TIMEOUT),
-    Payload.
-
-await_frame(Sock, Pred) ->
-    Frame = recv_frame(Sock),
-    case Pred(Frame) of
-        true -> Frame;
-        false -> await_frame(Sock, Pred)
-    end.
-
 %% The server answers a PING ahead of the frames that the events of the same
 %% socket read produce. The second PING leaves after the first answer, so the
 %% server reads it in a later read and its answer follows those frames.
@@ -1037,7 +1031,7 @@ frames_before(Sock, Pred) ->
     frames_before(Sock, Pred, []).
 
 frames_before(Sock, Pred, Acc) ->
-    Frame = recv_frame(Sock),
+    Frame = nhttp_test_helpers:h2_recv_frame(Sock),
     case Pred(Frame) of
         true -> lists:reverse(Acc);
         false -> frames_before(Sock, Pred, [Frame | Acc])
@@ -1049,7 +1043,7 @@ ping_round(Sock) ->
     frames_until_ping(Sock, Opaque, []).
 
 frames_until_ping(Sock, Opaque, Acc) ->
-    case recv_frame(Sock) of
+    case nhttp_test_helpers:h2_recv_frame(Sock) of
         {other, 0, ?H2_FRAME_PING, Opaque} -> lists:reverse(Acc);
         Frame -> frames_until_ping(Sock, Opaque, [Frame | Acc])
     end.
