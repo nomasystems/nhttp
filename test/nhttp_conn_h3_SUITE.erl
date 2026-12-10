@@ -12,6 +12,8 @@
 
 -define(CLIENT_STREAM_WINDOW, 16384).
 -define(H3_NO_ERROR, 16#0100).
+-define(H3_STREAM_CREATION_ERROR, 16#0103).
+-define(RESERVED_UNI_STREAM_TYPE, 16#21).
 -define(RESPONSE_TIMEOUT_MS, 5000).
 
 %%%-----------------------------------------------------------------------------
@@ -57,6 +59,7 @@
     h3_stream_reset/1,
     h3_connection_error/1,
     h3_goaway_event/1,
+    h3_ignored_uni_stream_stop_sending/1,
     h3_idle_timeout/1,
     h3_hibernate/1,
     h3_graceful_shutdown/1,
@@ -136,7 +139,8 @@ groups() ->
         {h3_protocol, [sequence], [
             h3_stream_reset,
             h3_connection_error,
-            h3_goaway_event
+            h3_goaway_event,
+            h3_ignored_uni_stream_stop_sending
         ]},
         {h3_lifecycle, [sequence], [
             h3_idle_timeout,
@@ -584,6 +588,20 @@ h3_goaway_event(Config) ->
 
     close_h3(QConn),
     ok.
+
+h3_ignored_uni_stream_stop_sending(Config) ->
+    {_, _, Port} = start_h3_server(Config, #{}),
+    {QConn, H3} = connect_h3(Port),
+    {ok, StreamId} = nhttp_h3_test_client:open_stream(QConn, uni),
+    ok = nhttp_h3_test_client:send_raw(
+        QConn, StreamId, <<?RESERVED_UNI_STREAM_TYPE, "ignored payload">>
+    ),
+    ?assertEqual(
+        {ok, ?H3_STREAM_CREATION_ERROR},
+        nquic_ctx_driver:await_stop_sending(QConn, StreamId, ?RESPONSE_TIMEOUT_MS)
+    ),
+    {ok, 200, _, <<"Hello!">>, _H3_1} = h3_request(QConn, H3, <<"GET">>, <<"/hello">>, <<>>),
+    close_h3(QConn).
 
 %%%-----------------------------------------------------------------------------
 %%% LIFECYCLE TESTS

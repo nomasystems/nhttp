@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - Requires nhttp_lib 2.3.0 and nquic 1.3.0
+- HTTP/3: a peer unidirectional stream of an unknown or reserved type gets STOP_SENDING(H3_STREAM_CREATION_ERROR)
 
 ### Fixed
 

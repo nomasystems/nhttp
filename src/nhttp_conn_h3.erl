@@ -1110,10 +1110,12 @@ stop_sending(State, StreamId, ErrorCode) ->
 %%%-----------------------------------------------------------------------------
 -spec handle_stream_data(#state{}, nhttp_lib:stream_id(), binary(), nhttp_h3:fin()) ->
     #state{}.
-handle_stream_data(State, StreamId, Data, Fin) ->
-    case nhttp_h3:recv(State#state.h3_conn, StreamId, Data, Fin) of
+handle_stream_data(#state{h3_conn = H3} = State, StreamId, Data, Fin) ->
+    case nhttp_h3:recv(H3, StreamId, Data, Fin) of
         {ok, Events, NewH3, Actions} ->
-            State1 = State#state{h3_conn = NewH3},
+            State1 = stop_if_ignored(
+                State#state{h3_conn = NewH3}, StreamId, nhttp_h3:stream_ignored(H3, StreamId)
+            ),
             State2 = execute_h3_actions(State1, Actions),
             handle_h3_events(State2, Events);
         {error, {connection_error, Code, _Reason}} ->
@@ -1150,6 +1152,20 @@ handle_stream_reset(State, StreamId, ErrorCode) ->
     ),
     State1 = State#state{h3_conn = NewH3},
     handle_h3_events(State1, Events).
+
+-doc """
+Stop a peer unidirectional stream that the codec starts to ignore, an
+unknown or reserved type, with H3_STREAM_CREATION_ERROR (RFC 9114
+Section 6.2.3). Its data would otherwise hold connection credit.
+""".
+-spec stop_if_ignored(#state{}, nhttp_lib:stream_id(), boolean()) -> #state{}.
+stop_if_ignored(State, _StreamId, true) ->
+    State;
+stop_if_ignored(#state{h3_conn = H3} = State, StreamId, false) ->
+    case nhttp_h3:stream_ignored(H3, StreamId) of
+        true -> stop_sending(State, StreamId, h3_error_to_code(h3_stream_creation_error));
+        false -> State
+    end.
 
 %%%-----------------------------------------------------------------------------
 %% INTERNAL FUNCTIONS - RESPONSE SENDING
