@@ -717,6 +717,10 @@ apply_body_event_result(
         undefined ->
             State#state{handler_state = NewHState}
     end;
+apply_body_event_result(State, StreamId, Request, ReqSpan, {data, _}, Result) ->
+    State1 = apply_h3_request_result(State, StreamId, Request, ReqSpan, Result),
+    State2 = end_body_phase(State1, StreamId),
+    stop_untaken_body(State2, StreamId, Result);
 apply_body_event_result(State, StreamId, Request, ReqSpan, _Event, Result) ->
     State1 = apply_h3_request_result(State, StreamId, Request, ReqSpan, Result),
     maybe_remove_stream_after_terminal(State1, StreamId).
@@ -825,7 +829,22 @@ dispatch_streaming_request_validated(
     State1 = State#state{h3_streams = Streams#{StreamId => Stream}},
     Result = nhttp_handler:safe_handle_request(Handler, Request, HState),
     State2 = apply_h3_request_result(State1, StreamId, Request, ReqSpan, Result),
-    maybe_remove_stream_after_terminal(State2, StreamId).
+    State3 = maybe_remove_stream_after_terminal(State2, StreamId),
+    stop_untaken_body(State3, StreamId, Result).
+
+-doc """
+Remove a request stream whose handler ended the body phase before the body
+ended. Later DATA and a peer reset of the stream then reach no handler. A
+producer response keeps its stream.
+""".
+-spec end_body_phase(#state{}, nhttp_lib:stream_id()) -> #state{}.
+end_body_phase(#state{h3_streams = Streams} = State, StreamId) ->
+    case maps:get(StreamId, Streams, undefined) of
+        #h3_stream{type = http} -> State#state{h3_streams = maps:remove(StreamId, Streams)};
+        #h3_stream{type = push} -> State;
+        #h3_stream{type = websocket} -> State;
+        undefined -> State
+    end.
 
 -doc """
 Answer a request that exceeds a limit. A body that is too large gets a
@@ -863,6 +882,32 @@ reset_stream_with_handler(#state{h3_streams = Streams} = State, StreamId, NewHSt
         handler_state = NewHState,
         h3_streams = maps:remove(StreamId, Streams)
     }.
+
+-doc """
+Stop reading a request body that the handler does not take (RFC 9114
+Section 4.1). After a complete response the code is H3_NO_ERROR. After a
+reset it is the code of the reset. A streaming response does not stop the
+body, because nhttp ends the producer when the peer resets its side.
+""".
+-spec stop_untaken_body(
+    #state{},
+    nhttp_lib:stream_id(),
+    nhttp_handler:request_result(term()) | nhttp_handler:handler_exception()
+) -> #state{}.
+stop_untaken_body(State, _StreamId, {accept_body, _BodyState, _NewHState}) ->
+    State;
+stop_untaken_body(State, _StreamId, {stream, _Spec, _NewHState}) ->
+    State;
+stop_untaken_body(State, StreamId, {reply, _Response, _NewHState}) ->
+    stop_sending(State, StreamId, h3_error_to_code(h3_no_error));
+stop_untaken_body(State, StreamId, {upgrade, websocket, _NewHState}) ->
+    stop_sending(State, StreamId, h3_error_to_code(h3_internal_error));
+stop_untaken_body(State, StreamId, {upgrade, websocket, _SessionOpts, _NewHState}) ->
+    stop_sending(State, StreamId, h3_error_to_code(h3_internal_error));
+stop_untaken_body(State, StreamId, {abort, _Reason, _NewHState}) ->
+    stop_sending(State, StreamId, h3_error_to_code(h3_internal_error));
+stop_untaken_body(State, StreamId, {nhttp_handler_exception, _Class, _Reason}) ->
+    stop_sending(State, StreamId, h3_error_to_code(h3_internal_error)).
 
 %%%-----------------------------------------------------------------------------
 %% INTERNAL FUNCTIONS - ERROR CODES

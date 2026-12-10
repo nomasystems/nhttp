@@ -41,6 +41,8 @@ octets that the handler took.
     bare_lf_is_400/1,
     duplex_producer_feeds_parts/1,
     form_with_file_part/1,
+    h3_early_reply_stops_body/1,
+    h3_large_reply_survives_stop_sending/1,
     held_events_bound_in_flight/1,
     missing_boundary_is_400/1,
     peer_reset_aborts/1,
@@ -56,6 +58,7 @@ octets that the handler took.
 -define(CHUNK, 16384).
 -define(FILE_SIZE, 4194304).
 -define(DUPLEX_FILE_SIZE, 262144).
+-define(LARGE_REPLY_SIZE, 2097152).
 -define(H1_H2_MEMORY_BOUND, 262144).
 -define(HELD_FILE_SIZE, 3145728).
 -define(SMALL_MAX_PARTS, 2).
@@ -64,6 +67,7 @@ octets that the handler took.
 -define(H2_DEFAULT_WINDOW, 65535).
 -define(H2_SETTINGS_INITIAL_WINDOW_SIZE, 4).
 -define(H2_CANCEL, 8).
+-define(H3_NO_ERROR, 16#0100).
 -define(H3_REQUEST_CANCELLED, 16#010c).
 -define(RECV_TIMEOUT, 10000).
 -define(HOLD_TIMEOUT, 10000).
@@ -90,7 +94,8 @@ groups() ->
     [
         {h1, [], protocol_cases()},
         {h2, [], protocol_cases() ++ [duplex_producer_feeds_parts]},
-        {h3, [], protocol_cases()}
+        {h3, [],
+            protocol_cases() ++ [h3_early_reply_stops_body, h3_large_reply_survives_stop_sending]}
     ].
 
 protocol_cases() ->
@@ -351,6 +356,39 @@ held_events_bound_in_flight(Config) ->
         _ -> ?assert(MaxInFlight =< Window)
     end.
 
+h3_early_reply_stops_body(Config) ->
+    Bad = <<"--", ?BOUNDARY/binary, "\nx">>,
+    Filler = binary:copy(<<"z">>, ?CHUNK),
+    Length = byte_size(Bad) + 2 * ?CHUNK,
+    {h3, Drv, H3, StreamId} = open(Config, <<"/form">>, content_type(), Length),
+    {ok, H3_1} = nhttp_h3_test_client:send_h3_data(Drv, H3, StreamId, Bad, nofin),
+    {ok, H3_2} = nhttp_h3_test_client:send_h3_data(Drv, H3_1, StreamId, Filler, nofin),
+    {ok, 400, _Headers, _Body, H3_3} =
+        nhttp_h3_test_client:recv_response(Drv, H3_2, StreamId, ?RECV_TIMEOUT),
+    ?assertEqual(
+        {ok, ?H3_NO_ERROR}, nquic_ctx_driver:await_stop_sending(Drv, StreamId, ?RECV_TIMEOUT)
+    ),
+    Form = form_body(?BOUNDARY, [{<<"a">>, #{}, <<"hello">>}]),
+    {ok, Next, H3_4} = nhttp_h3_test_client:open_request(
+        Drv, H3_3, <<"POST">>, <<"/form">>, [{<<"content-type">>, content_type()}], Form, fin
+    ),
+    ?assertMatch(
+        {ok, 200, _, _, _}, nhttp_h3_test_client:recv_response(Drv, H3_4, Next, ?RECV_TIMEOUT)
+    ),
+    ?assertEqual([{error, {bad_request, bare_lf}}], probe_events()).
+
+h3_large_reply_survives_stop_sending(Config) ->
+    {h3, Drv, H3, StreamId} = open(Config, <<"/large-reply">>, content_type(), 2 * ?CHUNK),
+    {ok, H3_1} = nhttp_h3_test_client:send_h3_data(
+        Drv, H3, StreamId, binary:copy(<<"z">>, ?CHUNK), nofin
+    ),
+    ?assertEqual(
+        {ok, ?H3_NO_ERROR}, nquic_ctx_driver:await_stop_sending(Drv, StreamId, ?RECV_TIMEOUT)
+    ),
+    {ok, 200, _Headers, Body, _H3_2} =
+        nhttp_h3_test_client:recv_response(Drv, H3_1, StreamId, ?RECV_TIMEOUT),
+    ?assertEqual(?LARGE_REPLY_SIZE, byte_size(Body)).
+
 duplex_producer_feeds_parts(Config) ->
     File = crypto:strong_rand_bytes(?DUPLEX_FILE_SIZE),
     Parts = [{<<"a">>, #{}, <<"hello">>}, {<<"f">>, #{filename => <<"f.bin">>}, File}],
@@ -364,6 +402,8 @@ duplex_producer_feeds_parts(Config) ->
 init(Args) ->
     {ok, Args}.
 
+handle_request(#{path := <<"/large-reply">>}, State) ->
+    {reply, nhttp_resp:ok(binary:copy(<<"r">>, ?LARGE_REPLY_SIZE)), State};
 handle_request(Req, State) ->
     {OptsKey, Mode} = route(nhttp_req:path(Req)),
     case nhttp_req_multipart:new(Req, maps:get(OptsKey, State)) of
@@ -641,6 +681,12 @@ probe_event(Worker) ->
         {probe, Worker, Event} -> Event
     after ?PROBE_TIMEOUT ->
         ct:fail(no_probe_event)
+    end.
+
+probe_events() ->
+    receive
+        {probe, _Worker, Event} -> [Event | probe_events()]
+    after 0 -> []
     end.
 
 abort_reason(h1) -> peer_closed;
