@@ -53,6 +53,7 @@
     send/4,
     send_datagram/2,
     send_fin/3,
+    send_blocked/2,
     send_fin/4,
     sockname/1
 ]).
@@ -85,12 +86,32 @@
     resets = #{} :: #{stream_id() => non_neg_integer()},
     stop_sendings = #{} :: #{stream_id() => non_neg_integer()},
     stop_waiters = #{} :: #{stream_id() => #waiter{}},
-    closed = false :: boolean()
+    closed = false :: boolean(),
+    blocked_query :: {pid(), reference()} | undefined
 }).
 
 %%%-----------------------------------------------------------------------------
 %% PUBLIC API
 %%%-----------------------------------------------------------------------------
+
+-doc """
+Ask whether a send waits for flow control credit.
+
+`{blocked, Accepted}` means that the current send call waits, and that
+nquic took `Accepted` octets of its data. `not_blocked` means that no send
+waits. During a send, the driver first reads every datagram in the socket
+and retries the send, so credit that reached the socket before the
+question counts.
+""".
+-spec send_blocked(driver(), timeout()) ->
+    {blocked, non_neg_integer()} | not_blocked | {error, timeout}.
+send_blocked(Drv, Timeout) ->
+    Ref = make_ref(),
+    Drv ! {send_blocked_query, self(), Ref},
+    receive
+        {send_blocked, Ref, Reply} -> Reply
+    after Timeout -> {error, timeout}
+    end.
 
 -doc "Connect to a server and run the owner loop. Mirrors `nquic:connect/3'.".
 -spec connect(inet:hostname() | inet:ip_address(), inet:port_number(), map()) ->
@@ -344,6 +365,9 @@ loop(#st{socket = Socket, parent = Parent} = St) ->
             loop(expire_accept_waiter(From, St));
         {stop_sending_timeout, From, StreamId} ->
             loop(expire_stop_waiter(From, StreamId, St));
+        {send_blocked_query, Pid, Ref} ->
+            Pid ! {send_blocked, Ref, not_blocked},
+            loop(St);
         {quic_drain, _Listener} ->
             do_close(St, #{}),
             exit(normal);
@@ -680,35 +704,57 @@ expire_stop_waiter(From, StreamId, #st{stop_waiters = W} = St) ->
 bp_send(Fin, StreamId, Data, Timeout, From, St) ->
     Deadline = deadline_at(Timeout),
     Bin = iolist_to_binary(Data),
-    case backpressure_send(Fin, StreamId, Bin, Deadline, arm_recv(St)) of
+    case backpressure_send(Fin, StreamId, Bin, 0, Deadline, arm_recv(St)) of
         {ok, St1} ->
             reply(From, ok),
-            St1;
+            answer_blocked_query(not_blocked, St1);
         {error, Reason, St1} ->
             reply(From, {error, Reason}),
-            St1
+            answer_blocked_query(not_blocked, St1)
+    end.
+
+-spec answer_blocked_query({blocked, non_neg_integer()} | not_blocked, #st{}) -> #st{}.
+answer_blocked_query(_Reply, #st{blocked_query = undefined} = St) ->
+    St;
+answer_blocked_query(Reply, #st{blocked_query = {Pid, Ref}} = St) ->
+    Pid ! {send_blocked, Ref, Reply},
+    St#st{blocked_query = undefined}.
+
+-spec drain_socket(#st{}) -> #st{}.
+drain_socket(#st{socket = Socket} = St) ->
+    case nquic_socket:recv_now(Socket) of
+        {ok, {Source, Bin}} ->
+            drain_socket(process_incoming(Source, Bin, St));
+        {select, _SI} ->
+            receive
+                {immediate_packet, Source, Bin} -> drain_socket(process_incoming(Source, Bin, St))
+            after 0 -> St
+            end;
+        {error, _Reason} ->
+            mark_closed(St)
     end.
 
 -spec backpressure_send(
-    fin | nofin, stream_id(), binary(), integer() | infinity, #st{}
+    fin | nofin, stream_id(), binary(), non_neg_integer(), integer() | infinity, #st{}
 ) -> {ok, #st{}} | {error, term(), #st{}}.
-backpressure_send(Fin, StreamId, Bin, Deadline, #st{ctx = Ctx} = St) ->
+backpressure_send(Fin, StreamId, Bin, Base, Deadline, #st{ctx = Ctx} = St) ->
     case lib_send(Fin, Ctx, StreamId, Bin) of
         {ok, Ctx1} ->
             {ok, arm_recv(St#st{ctx = Ctx1})};
         {blocked, Ctx1} when byte_size(Bin) >= 2 ->
             Half = byte_size(Bin) div 2,
             <<H1:Half/binary, H2/binary>> = Bin,
-            case backpressure_send(nofin, StreamId, H1, Deadline, St#st{ctx = Ctx1}) of
+            case backpressure_send(nofin, StreamId, H1, Base, Deadline, St#st{ctx = Ctx1}) of
                 {ok, St2} ->
-                    backpressure_send(Fin, StreamId, H2, Deadline, St2);
+                    backpressure_send(Fin, StreamId, H2, Base + Half, Deadline, St2);
                 Err ->
                     Err
             end;
         {blocked, Ctx1} ->
-            case wait_for_credit(Deadline, arm_recv(St#st{ctx = Ctx1})) of
+            St1 = answer_blocked_query({blocked, Base}, St#st{ctx = Ctx1}),
+            case wait_for_credit(Deadline, arm_recv(St1)) of
                 {ok, St2} ->
-                    backpressure_send(Fin, StreamId, Bin, Deadline, St2);
+                    backpressure_send(Fin, StreamId, Bin, Base, Deadline, St2);
                 {timeout, St2} ->
                     {error, {timeout, send}, St2}
             end;
@@ -756,7 +802,9 @@ wait_for_credit(Deadline, #st{socket = Socket, parent = Parent} = St) ->
                     {ok, process_timeout(Type, St)};
                 {quic_session_ticket, _Conn, Ticket} ->
                     Parent ! {quic_session_ticket, self(), Ticket},
-                    {ok, St}
+                    {ok, St};
+                {send_blocked_query, Pid, Ref} ->
+                    {ok, drain_socket(St#st{blocked_query = {Pid, Ref}})}
             after Tick ->
                 {ok, St}
             end
