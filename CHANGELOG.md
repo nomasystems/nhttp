@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Requires nhttp_lib 2.3.0 and nquic 1.3.0
+- HTTP/3: a peer unidirectional stream of an unknown or reserved type gets STOP_SENDING(H3_STREAM_CREATION_ERROR)
+
+### Fixed
+
+- HTTP/3: a frame larger than the flow control window of the peer no longer stalls its stream
+- HTTP/3: a request body above `max_body_size` gets a 413 and STOP_SENDING(H3_NO_ERROR), not RESET_STREAM(H3_REQUEST_REJECTED)
+
 ## [1.5.0] - 2026-12-01
 
 ### Added

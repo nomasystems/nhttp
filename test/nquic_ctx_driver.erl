@@ -34,6 +34,7 @@
     accept/2,
     accept_stream/1,
     accept_stream/2,
+    await_stop_sending/3,
     close/1,
     close/2,
     close_stream/2,
@@ -82,6 +83,8 @@
     %% {error, stream_not_found} the protocol returns once the reset
     %% stream is gone. The H3 test client asserts on the code.
     resets = #{} :: #{stream_id() => non_neg_integer()},
+    stop_sendings = #{} :: #{stream_id() => non_neg_integer()},
+    stop_waiters = #{} :: #{stream_id() => #waiter{}},
     closed = false :: boolean()
 }).
 
@@ -161,6 +164,15 @@ accept_stream(Drv) ->
 -spec accept_stream(driver(), timeout()) -> {ok, stream_id()} | {error, term()}.
 accept_stream(Drv, Timeout) ->
     call(Drv, {accept_stream, Timeout}).
+
+-doc """
+Wait for a STOP_SENDING of the peer on `StreamId' and return its
+application error code.
+""".
+-spec await_stop_sending(driver(), stream_id(), timeout()) ->
+    {ok, non_neg_integer()} | {error, term()}.
+await_stop_sending(Drv, StreamId, Timeout) ->
+    call(Drv, {await_stop_sending, StreamId, Timeout}).
 
 -doc "Close a stream. Mirrors `nquic:close_stream/2'.".
 -spec close_stream(driver(), stream_id()) -> ok | {error, term()}.
@@ -330,6 +342,8 @@ loop(#st{socket = Socket, parent = Parent} = St) ->
             loop(expire_recv_waiter(From, StreamId, St));
         {accept_timeout, From} ->
             loop(expire_accept_waiter(From, St));
+        {stop_sending_timeout, From, StreamId} ->
+            loop(expire_stop_waiter(From, StreamId, St));
         {quic_drain, _Listener} ->
             do_close(St, #{}),
             exit(normal);
@@ -501,7 +515,9 @@ handle_call(recv_datagram, From, #st{datagrams = DQ} = St) ->
 handle_call({recv, StreamId, Timeout}, From, St) ->
     try_recv(StreamId, From, Timeout, St);
 handle_call({accept_stream, Timeout}, From, St) ->
-    try_accept(From, Timeout, St).
+    try_accept(From, Timeout, St);
+handle_call({await_stop_sending, StreamId, Timeout}, From, St) ->
+    try_stop_sending(StreamId, From, Timeout, St).
 
 %%%-----------------------------------------------------------------------------
 %% RECV / ACCEPT WAITERS
@@ -613,6 +629,38 @@ expire_accept_waiter(From, #st{accept_waiters = Waiters} = St) ->
             reply(From, {error, timeout}),
             St#st{accept_waiters = Rest};
         false ->
+            St
+    end.
+
+-spec try_stop_sending(stream_id(), from(), timeout(), #st{}) -> #st{}.
+try_stop_sending(StreamId, From, Timeout, #st{stop_sendings = S, stop_waiters = W} = St) ->
+    case S of
+        #{StreamId := Code} ->
+            reply(From, {ok, Code}),
+            St;
+        #{} ->
+            Timer = arm_timer(Timeout, {stop_sending_timeout, From, StreamId}),
+            St#st{stop_waiters = W#{StreamId => #waiter{from = From, timer = Timer}}}
+    end.
+
+-spec satisfy_stop_waiter(stream_id(), #st{}) -> #st{}.
+satisfy_stop_waiter(StreamId, #st{stop_sendings = S, stop_waiters = W} = St) ->
+    case maps:take(StreamId, W) of
+        {#waiter{from = From, timer = Timer}, W1} ->
+            cancel_timer(Timer),
+            reply(From, {ok, maps:get(StreamId, S)}),
+            St#st{stop_waiters = W1};
+        error ->
+            St
+    end.
+
+-spec expire_stop_waiter(from(), stream_id(), #st{}) -> #st{}.
+expire_stop_waiter(From, StreamId, #st{stop_waiters = W} = St) ->
+    case maps:take(StreamId, W) of
+        {#waiter{from = From}, W1} ->
+            reply(From, {error, timeout}),
+            St#st{stop_waiters = W1};
+        _ ->
             St
     end.
 
@@ -740,6 +788,10 @@ process_events([{stream_opened, StreamId} | Rest], St) ->
 process_events([{stream_reset, StreamId, Code} | Rest], #st{resets = R} = St) ->
     St1 = St#st{resets = R#{StreamId => Code}},
     process_events(Rest, satisfy_recv_waiters(StreamId, St1));
+process_events([{stop_sending, StreamId, Code} | Rest], #st{stop_sendings = S} = St) ->
+    process_events(
+        Rest, satisfy_stop_waiter(StreamId, St#st{stop_sendings = S#{StreamId => Code}})
+    );
 process_events([{datagram_received, Data} | Rest], #st{datagrams = DQ} = St) ->
     process_events(Rest, St#st{datagrams = queue:in(Data, DQ)});
 process_events([{new_session_ticket, Bin} | Rest], #st{ctx = Ctx} = St) ->

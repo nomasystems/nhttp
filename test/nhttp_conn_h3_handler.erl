@@ -15,6 +15,11 @@
     terminate/2
 ]).
 
+-export([above_window_body/0]).
+
+-define(ABOVE_WINDOW_BODY_SIZE, 65536).
+-define(OCTET_STREAM, [{<<"content-type">>, <<"application/octet-stream">>}]).
+
 %%%-----------------------------------------------------------------------------
 %%% HANDLER CALLBACKS
 %%%-----------------------------------------------------------------------------
@@ -62,6 +67,11 @@ handle_request(#{path := <<"/small">>}, State) ->
 handle_request(#{path := <<"/no-ct">>}, State) ->
     Body = binary:copy(<<"no content type data ">>, 100),
     {reply, #{status => 200, headers => [], body => Body}, State};
+handle_request(#{path := <<"/above-window-reply">>}, State) ->
+    {reply, #{status => 200, headers => ?OCTET_STREAM, body => above_window_body()}, State};
+handle_request(#{path := <<"/above-window-chunk">>}, State) ->
+    Producer = stream_chunks_producer([above_window_body()]),
+    {stream, nhttp_stream:producer(200, ?OCTET_STREAM, Producer), State};
 handle_request(#{path := <<"/stream-iterator">>}, State) ->
     Headers = [{<<"content-type">>, <<"text/plain">>}],
     Producer = stream_chunks_producer([<<"chunk1">>, <<"chunk2">>, <<"chunk3">>]),
@@ -106,6 +116,9 @@ terminate(_Reason, _State) ->
 %%%-----------------------------------------------------------------------------
 %%% INTERNAL FUNCTIONS
 %%%-----------------------------------------------------------------------------
+
+above_window_body() ->
+    <<<<(I rem 251)>> || I <- lists:seq(0, ?ABOVE_WINDOW_BODY_SIZE - 1)>>.
 
 stream_chunks_producer(Chunks) ->
     fun(SendChunk) ->

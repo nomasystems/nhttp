@@ -10,6 +10,12 @@
 -include_lib("common_test/include/ct.hrl").
 -include_lib("stdlib/include/assert.hrl").
 
+-define(CLIENT_STREAM_WINDOW, 16384).
+-define(H3_NO_ERROR, 16#0100).
+-define(H3_STREAM_CREATION_ERROR, 16#0103).
+-define(RESERVED_UNI_STREAM_TYPE, 16#21).
+-define(RESPONSE_TIMEOUT_MS, 5000).
+
 %%%-----------------------------------------------------------------------------
 %%% CT CALLBACKS
 %%%-----------------------------------------------------------------------------
@@ -39,9 +45,12 @@
     h3_handler_init_error/1,
     h3_stream_iterator/1,
     h3_stream_iterator_fin_only/1,
+    h3_reply_above_client_window/1,
+    h3_stream_chunk_above_client_window/1,
     h3_limit_uri_too_long/1,
     h3_limit_header_too_large/1,
     h3_limit_body_too_large/1,
+    h3_limit_body_too_large_stop_sending/1,
     h3_compression_gzip/1,
     h3_compression_disabled/1,
     h3_compression_below_threshold/1,
@@ -50,6 +59,7 @@
     h3_stream_reset/1,
     h3_connection_error/1,
     h3_goaway_event/1,
+    h3_ignored_uni_stream_stop_sending/1,
     h3_idle_timeout/1,
     h3_hibernate/1,
     h3_graceful_shutdown/1,
@@ -82,6 +92,7 @@ all() ->
     [
         {group, h3_requests},
         {group, h3_streaming},
+        {group, h3_send_window},
         {group, h3_limits},
         {group, h3_compression},
         {group, h3_protocol},
@@ -108,10 +119,15 @@ groups() ->
             h3_stream_iterator,
             h3_stream_iterator_fin_only
         ]},
+        {h3_send_window, [sequence], [
+            h3_reply_above_client_window,
+            h3_stream_chunk_above_client_window
+        ]},
         {h3_limits, [sequence], [
             h3_limit_uri_too_long,
             h3_limit_header_too_large,
-            h3_limit_body_too_large
+            h3_limit_body_too_large,
+            h3_limit_body_too_large_stop_sending
         ]},
         {h3_compression, [sequence], [
             h3_compression_gzip,
@@ -123,7 +139,8 @@ groups() ->
         {h3_protocol, [sequence], [
             h3_stream_reset,
             h3_connection_error,
-            h3_goaway_event
+            h3_goaway_event,
+            h3_ignored_uni_stream_stop_sending
         ]},
         {h3_lifecycle, [sequence], [
             h3_idle_timeout,
@@ -349,6 +366,23 @@ h3_stream_iterator_fin_only(Config) ->
     close_h3(QConn),
     ok.
 
+h3_reply_above_client_window(Config) ->
+    assert_above_window_body(Config, <<"/above-window-reply">>).
+
+h3_stream_chunk_above_client_window(Config) ->
+    assert_above_window_body(Config, <<"/above-window-chunk">>).
+
+assert_above_window_body(Config, Path) ->
+    {_, _, Port} = start_h3_server(Config, #{}),
+    {QConn, H3} = nhttp_h3_test_client:connect(Port, #{
+        transport => #{initial_max_stream_data_bidi_local => ?CLIENT_STREAM_WINDOW}
+    }),
+    Expected = nhttp_conn_h3_handler:above_window_body(),
+    ?assert(byte_size(Expected) >= 4 * ?CLIENT_STREAM_WINDOW),
+    {ok, 200, _, Body, _H3_1} = h3_request(QConn, H3, <<"GET">>, Path, <<>>),
+    ?assertEqual(Expected, Body),
+    close_h3(QConn).
+
 %%%-----------------------------------------------------------------------------
 %%% LIMIT TESTS
 %%%-----------------------------------------------------------------------------
@@ -384,6 +418,22 @@ h3_limit_body_too_large(Config) ->
 
     close_h3(QConn),
     ok.
+
+h3_limit_body_too_large_stop_sending(Config) ->
+    {_, _, Port} = start_h3_server(Config, #{max_body_size => 64}),
+    {QConn, H3} = connect_h3(Port),
+    LargeBody = binary:copy(<<"x">>, 1024),
+    {ok, StreamId, H3_1} = nhttp_h3_test_client:open_request(
+        QConn, H3, <<"POST">>, <<"/echo">>, [], LargeBody, nofin
+    ),
+    {ok, 413, _, _, H3_2} =
+        nhttp_h3_test_client:recv_response(QConn, H3_1, StreamId, ?RESPONSE_TIMEOUT_MS),
+    ?assertEqual(
+        {ok, ?H3_NO_ERROR},
+        nquic_ctx_driver:await_stop_sending(QConn, StreamId, ?RESPONSE_TIMEOUT_MS)
+    ),
+    {ok, 200, _, <<"Hello!">>, _H3_3} = h3_request(QConn, H3_2, <<"GET">>, <<"/hello">>, <<>>),
+    close_h3(QConn).
 
 %%%-----------------------------------------------------------------------------
 %%% COMPRESSION TESTS
@@ -538,6 +588,20 @@ h3_goaway_event(Config) ->
 
     close_h3(QConn),
     ok.
+
+h3_ignored_uni_stream_stop_sending(Config) ->
+    {_, _, Port} = start_h3_server(Config, #{}),
+    {QConn, H3} = connect_h3(Port),
+    {ok, StreamId} = nhttp_h3_test_client:open_stream(QConn, uni),
+    ok = nhttp_h3_test_client:send_raw(
+        QConn, StreamId, <<?RESERVED_UNI_STREAM_TYPE, "ignored payload">>
+    ),
+    ?assertEqual(
+        {ok, ?H3_STREAM_CREATION_ERROR},
+        nquic_ctx_driver:await_stop_sending(QConn, StreamId, ?RESPONSE_TIMEOUT_MS)
+    ),
+    {ok, 200, _, <<"Hello!">>, _H3_1} = h3_request(QConn, H3, <<"GET">>, <<"/hello">>, <<>>),
+    close_h3(QConn).
 
 %%%-----------------------------------------------------------------------------
 %%% LIFECYCLE TESTS
