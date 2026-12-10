@@ -29,12 +29,15 @@
     drain_tcp/2,
     h2_connect/1,
     h2_open_stream/3,
+    h2_await_frame/2,
     h2_recv/2,
+    h2_recv_frame/1,
     h2_recv_stream/3,
     h2_response_body/2,
     h2_response_status/1,
     h2_send_data/4,
     h2_send_headers/5,
+    h2_send_headers/6,
     h2_send_post/4,
     h2_send_raw/2,
     h2_send_request/3,
@@ -54,6 +57,7 @@
 -define(H2_IDLE_TIMEOUT, 5000).
 -define(POLL_INTERVAL, 25).
 -define(SETTINGS_RECV_MS, 1000).
+-define(FRAME_TIMEOUT, 2000).
 -define(STREAM_TAIL_MS, 200).
 -define(H2_PREFACE, <<"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n">>).
 
@@ -278,6 +282,23 @@ h2_send_window_update(Sock, StreamId, Increment) ->
 h2_recv(Sock, Timeout) ->
     h2_recv(Sock, Timeout, <<>>, []).
 
+-doc "Read the next whole frame, waiting at most two seconds for each part.".
+-spec h2_recv_frame(h2_sock()) -> h2_frame().
+h2_recv_frame(Sock) ->
+    {ok, <<Len:24, _/binary>> = Head} = sock_recv(Sock, 9, ?FRAME_TIMEOUT),
+    Payload = recv_payload(Sock, Len),
+    {[Frame], <<>>} = decode_h2_frames(<<Head/binary, Payload/binary>>),
+    Frame.
+
+-doc "Read frames until one satisfies `Pred`, and return it. Drop the frames before it.".
+-spec h2_await_frame(h2_sock(), fun((h2_frame()) -> boolean())) -> h2_frame().
+h2_await_frame(Sock, Pred) ->
+    Frame = h2_recv_frame(Sock),
+    case Pred(Frame) of
+        true -> Frame;
+        false -> h2_await_frame(Sock, Pred)
+    end.
+
 -doc """
 Receive frames until the stream ends (END_STREAM or RST_STREAM), then
 drain the socket for a short tail so frames sent right after are seen.
@@ -334,6 +355,13 @@ h2_send_data(Sock, StreamId, Data, EndStream) ->
     h2_sock(), non_neg_integer(), binary(), non_neg_integer(), boolean()
 ) -> ok | {error, term()}.
 h2_send_headers(Sock, StreamId, Path, Length, EndStream) ->
+    h2_send_headers(Sock, StreamId, Path, Length, EndStream, []).
+
+-doc "Send a POST HEADERS frame with `content-length` set to `Length` and the fields of `Extra`.".
+-spec h2_send_headers(
+    h2_sock(), non_neg_integer(), binary(), non_neg_integer(), boolean(), [{binary(), binary()}]
+) -> ok | {error, term()}.
+h2_send_headers(Sock, StreamId, Path, Length, EndStream, Extra) ->
     {ok, Enc} = nhttp_hpack:new(),
     Headers = [
         {<<":method">>, <<"POST">>},
@@ -341,6 +369,7 @@ h2_send_headers(Sock, StreamId, Path, Length, EndStream) ->
         {<<":authority">>, <<"localhost">>},
         {<<":path">>, Path},
         {<<"content-length">>, integer_to_binary(Length)}
+        | Extra
     ],
     {ok, IOList, _Enc1} = nhttp_hpack:encode(Headers, Enc),
     Block = iolist_to_binary(IOList),
@@ -384,6 +413,13 @@ scheme(_Sock) -> <<"https">>.
 -spec scheme_index(h2_sock()) -> byte().
 scheme_index(Sock) when is_port(Sock) -> 16#86;
 scheme_index(_Sock) -> 16#87.
+
+-spec recv_payload(h2_sock(), non_neg_integer()) -> binary().
+recv_payload(_Sock, 0) ->
+    <<>>;
+recv_payload(Sock, Len) ->
+    {ok, Payload} = sock_recv(Sock, Len, ?FRAME_TIMEOUT),
+    Payload.
 
 -spec sock_recv(h2_sock(), non_neg_integer(), timeout()) -> {ok, binary()} | {error, term()}.
 sock_recv(Sock, Length, Timeout) when is_port(Sock) ->
