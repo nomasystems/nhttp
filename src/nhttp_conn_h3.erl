@@ -1079,13 +1079,20 @@ process_quic_events(State, [Event | Rest]) ->
     State1 = process_quic_event(State, Event),
     process_quic_events(State1, Rest).
 
+-doc """
+Reset the send side of `StreamId`. A stream that the server cannot send
+on, a peer unidirectional stream, gets STOP_SENDING instead (RFC 9114
+Section 6.2).
+""".
 -spec reset_stream(#state{}, nhttp_lib:stream_id(), non_neg_integer()) -> #state{}.
 reset_stream(State0, StreamId, ErrorCode) ->
     State = drop_send_buffer(State0, StreamId),
     case nquic_lib:reset_stream(State#state.ctx, StreamId, ErrorCode) of
         {ok, Ctx1} ->
             State#state{ctx = Ctx1};
-        {error, _} ->
+        {error, stream_state_error} ->
+            stop_sending(State, StreamId, ErrorCode);
+        {error, unknown_stream} ->
             State
     end.
 
