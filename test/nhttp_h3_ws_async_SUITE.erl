@@ -374,21 +374,28 @@ h3_try_recv_frame_for(Ctx, StreamId, Timeout) ->
     Deadline = erlang:monotonic_time(millisecond) + Timeout,
     h3_try_recv_loop(Ctx, StreamId, Deadline).
 
-h3_try_recv_loop(#ctx{qconn = QConn, h3 = H3} = Ctx, StreamId, Deadline) ->
+h3_try_recv_loop(#ctx{qconn = QConn} = Ctx, StreamId, Deadline) ->
     case pop_inbox(StreamId) of
         {ok, Frame} ->
             Frame;
         none ->
             Remaining = max(Deadline - erlang:monotonic_time(millisecond), 0),
-            case nhttp_h3_test_client:recv_events(QConn, H3, StreamId, Remaining) of
+            case nhttp_h3_test_client:recv_events(QConn, recv_codec(Ctx), StreamId, Remaining) of
                 {ok, Events, H3_1} ->
+                    erlang:put({?MODULE, recv_codec}, H3_1),
                     case extract_ws_frame(Events, StreamId) of
                         {ok, Frame} -> Frame;
-                        none -> h3_try_recv_loop(Ctx#ctx{h3 = H3_1}, StreamId, Deadline)
+                        none -> h3_try_recv_loop(Ctx, StreamId, Deadline)
                     end;
                 {error, _} ->
                     timeout
             end
+    end.
+
+recv_codec(#ctx{h3 = H3}) ->
+    case erlang:get({?MODULE, recv_codec}) of
+        undefined -> H3;
+        Saved -> Saved
     end.
 
 extract_ws_frame(Events, StreamId) ->

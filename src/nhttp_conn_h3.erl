@@ -244,11 +244,14 @@ track(Tab) ->
     offer_result().
 drain_send_buffer(State, _StreamId, []) ->
     {sent, State};
-drain_send_buffer(State, StreamId, [{Data, Fin} | Rest] = Pending) ->
+drain_send_buffer(State, StreamId, [{Data, Fin} | Rest]) ->
     case quic_send(State, StreamId, Data, Fin) of
-        {sent, State1} -> drain_send_buffer(State1, StreamId, Rest);
-        {blocked, State1} -> {stashed, put_send_buffer(State1, StreamId, lists:reverse(Pending))};
-        {error, _Reason, _State1} = Error -> Error
+        {sent, State1} ->
+            drain_send_buffer(State1, StreamId, Rest);
+        {partial, Tail, State1} ->
+            {stashed, put_send_buffer(State1, StreamId, lists:reverse([{Tail, Fin} | Rest]))};
+        {error, _Reason, _State1} = Error ->
+            Error
     end.
 
 -doc """
@@ -330,30 +333,35 @@ put_send_buffer(#state{h3_send_buffers = Buffers} = State, StreamId, Buffer) ->
     State#state{h3_send_buffers = Buffers#{StreamId => Buffer}}.
 
 -doc """
-Hand `Data` to QUIC, or reply which flow control limit refused it. nquic
-refuses a blocked send whole and tells the peer with a DATA_BLOCKED or
-STREAM_DATA_BLOCKED frame.
+Hand `Data` to QUIC. nquic queues the first octets that the flow control
+windows and its send buffer allow, and sends FIN only with the last
+octet. `{partial, Tail, State}` holds the octets that QUIC did not take,
+and `{stream_writable, StreamId}` follows. A window limit also tells the
+peer with a DATA_BLOCKED or STREAM_DATA_BLOCKED frame.
 """.
 -spec quic_send(#state{}, nhttp_lib:stream_id(), iodata(), nhttp_h3:fin()) ->
-    {sent | blocked, #state{}} | {error, send_error(), #state{}}.
+    {sent, #state{}} | {partial, binary(), #state{}} | {error, send_error(), #state{}}.
 quic_send(#state{ctx = Ctx} = State, StreamId, Data, Fin) ->
+    Size = iolist_size(Data),
     case quic_send_ctx(Ctx, StreamId, Data, Fin) of
-        {ok, Ctx1} ->
+        {ok, Size, Ctx1} ->
             {sent, State#state{ctx = Ctx1}};
-        {error, {stream_flow_control_blocked, _Limit}, Ctx1} ->
-            {blocked, State#state{ctx = Ctx1}};
-        {error, {conn_flow_control_blocked, _Limit}, Ctx1} ->
-            {blocked, State#state{ctx = Ctx1}};
+        {ok, Queued, Ctx1} ->
+            {partial, unsent_tail(Data, Queued), State#state{ctx = Ctx1}};
+        {error, Reason, Ctx1} ->
+            {error, {quic, Reason}, State#state{ctx = Ctx1}};
         {error, Reason} ->
             {error, {quic, Reason}, State}
     end.
 
 -spec quic_send_ctx(nquic:ctx(), nhttp_lib:stream_id(), iodata(), nhttp_h3:fin()) ->
-    {ok, nquic:ctx()} | {error, term(), nquic:ctx()} | {error, term()}.
+    {ok, non_neg_integer(), nquic:ctx()}
+    | {error, nquic_error:any_reason(), nquic:ctx()}
+    | {error, nquic_error:any_reason()}.
 quic_send_ctx(Ctx, StreamId, Data, nofin) ->
-    nquic_lib:send(Ctx, StreamId, Data);
+    nquic_lib:send_capped(Ctx, StreamId, Data, nofin);
 quic_send_ctx(Ctx, StreamId, Data, fin) ->
-    nquic_lib:send_fin_noflush(Ctx, StreamId, Data).
+    nquic_lib:send_capped_noflush(Ctx, StreamId, Data, fin).
 
 -spec settle_offer(offer_result()) -> #state{}.
 settle_offer({sent, State}) ->
@@ -363,6 +371,33 @@ settle_offer({stashed, State}) ->
 settle_offer({error, Reason, State}) ->
     nhttp_log:sock_send_failed(log_ctx(State), Reason),
     State.
+
+-spec skip_octets(iodata() | byte(), non_neg_integer()) -> {iodata() | byte(), non_neg_integer()}.
+skip_octets(Data, 0) ->
+    {Data, 0};
+skip_octets(Bin, N) when is_binary(Bin), byte_size(Bin) =< N ->
+    {<<>>, N - byte_size(Bin)};
+skip_octets(Bin, N) when is_binary(Bin) ->
+    <<_:N/binary, Tail/binary>> = Bin,
+    {Tail, 0};
+skip_octets(Byte, N) when is_integer(Byte) ->
+    {<<>>, N - 1};
+skip_octets([], N) ->
+    {[], N};
+skip_octets([Head | Rest], N) ->
+    case skip_octets(Head, N) of
+        {Tail, 0} -> {[Tail | Rest], 0};
+        {_Skipped, N1} -> skip_octets(Rest, N1)
+    end.
+
+-doc """
+The octets of `Data` after the first `Queued`, as one binary. nquic
+flattens each offer, so a binary tail is not copied again on a retry.
+""".
+-spec unsent_tail(iodata(), non_neg_integer()) -> binary().
+unsent_tail(Data, Queued) ->
+    {Tail, 0} = skip_octets(Data, Queued),
+    iolist_to_binary(Tail).
 
 %%%-----------------------------------------------------------------------------
 %% INTERNAL FUNCTIONS - COMPRESSION
@@ -791,11 +826,16 @@ dispatch_streaming_request_validated(
     State2 = apply_h3_request_result(State1, StreamId, Request, ReqSpan, Result),
     maybe_remove_stream_after_terminal(State2, StreamId).
 
+-doc """
+Answer a request that exceeds a limit. A body that is too large gets a
+complete 413, and the server stops reading the rest of it with
+STOP_SENDING(H3_NO_ERROR) (RFC 9114 Section 4.1).
+""".
 -spec handle_h3_limit_error(#state{}, nhttp_lib:stream_id(), nhttp_limits:limit_error()) ->
     #state{}.
 handle_h3_limit_error(State, StreamId, body_too_large = E) ->
     State1 = send_h3_error_response(State, StreamId, nhttp_limits:error_to_status(E)),
-    reset_stream(State1, StreamId, h3_error_to_code(h3_request_rejected));
+    stop_sending(State1, StreamId, h3_error_to_code(h3_no_error));
 handle_h3_limit_error(State, StreamId, LimitError) ->
     send_h3_error_response(State, StreamId, nhttp_limits:error_to_status(LimitError)).
 
@@ -1049,6 +1089,22 @@ reset_stream(State0, StreamId, ErrorCode) ->
             State
     end.
 
+-doc """
+Stop reading `StreamId` and ask the peer to stop sending on it. nquic
+refuses a stream that it already closed, and a stream that the server
+only sends on. Both keep the state.
+""".
+-spec stop_sending(#state{}, nhttp_lib:stream_id(), non_neg_integer()) -> #state{}.
+stop_sending(State, StreamId, ErrorCode) ->
+    case nquic_lib:stop_sending(State#state.ctx, StreamId, ErrorCode) of
+        {ok, Ctx1} ->
+            State#state{ctx = Ctx1};
+        {error, stream_not_found} ->
+            State;
+        {error, stream_state_error} ->
+            State
+    end.
+
 %%%-----------------------------------------------------------------------------
 %% INTERNAL FUNCTIONS - MESSAGE HANDLING
 %%%-----------------------------------------------------------------------------
@@ -1101,11 +1157,11 @@ handle_stream_reset(State, StreamId, ErrorCode) ->
 -doc """
 Offer one encoded frame for `StreamId` to QUIC, and name the outcome:
 - `sent`: QUIC took the frame.
-- `stashed`: flow control refused it, or older frames of the stream still
-  wait. The frame waits in `h3_send_buffers` behind them and leaves on
-  `{stream_writable, StreamId}`, in order.
-- `{error, Reason, State}`: QUIC refused it for another reason. Nothing
-  was queued.
+- `stashed`: QUIC took part of the frame or none of it, or older frames
+  of the stream still wait. The octets that QUIC did not take wait in
+  `h3_send_buffers` and leave on `{stream_writable, StreamId}`, in order.
+- `{error, Reason, State}`: QUIC refused it for another reason than flow
+  control. Nothing was queued.
 """.
 -spec offer_h3_data(#state{}, nhttp_lib:stream_id(), iodata(), nhttp_h3:fin()) ->
     offer_result().
@@ -1115,9 +1171,12 @@ offer_h3_data(#state{h3_send_buffers = Buffers} = State, StreamId, Data, Fin) ->
             {stashed, put_send_buffer(State, StreamId, [{Data, Fin} | Buffer])};
         error ->
             case quic_send(State, StreamId, Data, Fin) of
-                {sent, State1} -> {sent, State1};
-                {blocked, State1} -> {stashed, put_send_buffer(State1, StreamId, [{Data, Fin}])};
-                {error, _Reason, _State1} = Error -> Error
+                {sent, State1} ->
+                    {sent, State1};
+                {partial, Tail, State1} ->
+                    {stashed, put_send_buffer(State1, StreamId, [{Tail, Fin}])};
+                {error, _Reason, _State1} = Error ->
+                    Error
             end
     end.
 
