@@ -3,26 +3,38 @@
 -moduledoc """
 Server-Sent Events (SSE) helpers for nhttp.
 
-Provides convenience functions for building SSE responses per the
-W3C Server-Sent Events specification.
+The encoders write the event stream format of the WHATWG HTML standard,
+section "Server-sent events". Each function returns one or more lines.
+A blank line ends an event, and the client then dispatches it. `data/1`,
+`event/1` and `event/2` write that blank line. Write `id/1` before the
+`data/1` or `event/2` of its event.
+
+`data/1` and `comment/1` split the value at CRLF, CR and LF, and write one
+line for each part. `event/2` and `id/1` write one line, and return an
+error for a value that the format cannot carry.
 
 ## Example Usage
 
 ```erlang
 handle_request(#{path := <<"/events">>}, State) ->
-    Headers = nhttp_sse:headers(),
-    Producer = fun(SendChunk) ->
-        loop(SendChunk)
-    end,
-    Spec = nhttp_stream:producer(200, Headers, Producer),
+    Producer = fun(SendChunk) -> loop(SendChunk, 0) end,
+    Spec = nhttp_stream:producer(200, nhttp_sse:headers(), Producer),
     {stream, Spec, State}.
 
-loop(SendChunk) ->
-    Event = nhttp_sse:event(<<"update">>, <<"new data arrived">>),
-    case SendChunk(Event) of
-        ok -> loop(SendChunk);
-        {error, _} -> ok
+loop(SendChunk, N) ->
+    maybe
+        {ok, Id} ?= nhttp_sse:id(integer_to_binary(N)),
+        {ok, Event} ?= nhttp_sse:event(<<"update">>, <<"new data arrived">>),
+        ok ?= SendChunk([Id, Event]),
+        loop(SendChunk, N + 1)
     end.
+```
+
+A comment line keeps an idle stream open through proxies. It does not
+dispatch an event:
+
+```erlang
+SendChunk(nhttp_sse:comment(<<"keepalive">>)).
 ```
 """.
 
@@ -30,6 +42,7 @@ loop(SendChunk) ->
 %% API
 %%%-----------------------------------------------------------------------------
 -export([
+    comment/1,
     data/1,
     event/1,
     event/2,
@@ -40,33 +53,58 @@ loop(SendChunk) ->
 ]).
 
 %%%-----------------------------------------------------------------------------
+%% TYPES
+%%%-----------------------------------------------------------------------------
+-export_type([error/0]).
+
+-type error() :: invalid_event_type | invalid_id.
+
+%%%-----------------------------------------------------------------------------
+%% MACROS
+%%%-----------------------------------------------------------------------------
+-define(LINE_BREAKS, [<<"\r\n">>, <<"\r">>, <<"\n">>]).
+-define(LINE_BREAKS_KEY, '$nhttp_sse_line_breaks').
+
+%%%-----------------------------------------------------------------------------
 %% API
 %%%-----------------------------------------------------------------------------
 -doc """
-Encode a data field, properly handling multi-line data.
-Each line of data is prefixed with "data: " per the SSE spec.
+Encode a comment. Each line of `Text` becomes a line `: <line>`.
+
+A comment does not end an event. `comment(<<"keepalive">>)` gives
+`<<": keepalive\n">>`.
 """.
--spec data(iodata()) -> iolist().
-data(Data) when is_binary(Data) ->
-    encode_data_lines(Data);
-data(Data) ->
-    encode_data_lines(iolist_to_binary(Data)).
+-spec comment(iodata()) -> iolist().
+comment(Text) ->
+    prefix_lines(<<": ">>, Text).
 
 -doc """
-Encode a data-only event (no event type).
-The data field may contain newlines. They will be properly encoded.
+Encode a data field and end the event.
+
+Each line of `Data` becomes a line `data: <line>`. CRLF, CR and LF each
+end a line. The client joins the lines with LF.
 """.
+-spec data(iodata()) -> iolist().
+data(Data) ->
+    [prefix_lines(<<"data: ">>, Data), <<"\n">>].
+
+-doc "Encode an event of the default type `message`. Same as `data/1`.".
 -spec event(iodata()) -> iolist().
 event(Data) ->
     data(Data).
 
 -doc """
-Encode a named event with data.
-The event type should not contain newlines.
+Encode an event of type `EventType`, with `Data` encoded as in `data/1`.
+
+A CR or LF in `EventType` gives `{error, invalid_event_type}`.
 """.
--spec event(iodata(), iodata()) -> iolist().
+-spec event(iodata(), iodata()) -> {ok, iolist()} | {error, invalid_event_type}.
 event(EventType, Data) ->
-    [<<"event: ">>, EventType, <<"\n">>, data(Data)].
+    Type = iolist_to_binary(EventType),
+    case has_line_break(Type) of
+        false -> {ok, [<<"event: ">>, Type, <<"\n">>, data(Data)]};
+        true -> {error, invalid_event_type}
+    end.
 
 -doc "Returns the required headers for an SSE response.".
 -spec headers() -> [{binary(), binary()}].
@@ -82,12 +120,19 @@ headers(Extra) ->
     headers() ++ Extra.
 
 -doc """
-Encode an event ID field.
-The id should not contain newlines.
+Encode an event ID field. Write it before the `data/1` or `event/2` of
+its event.
+
+A CR, LF or NULL in `Id` gives `{error, invalid_id}`. The client ignores
+an ID that contains NULL.
 """.
--spec id(iodata()) -> iolist().
+-spec id(iodata()) -> {ok, iolist()} | {error, invalid_id}.
 id(Id) ->
-    [<<"id: ">>, Id, <<"\n">>].
+    Value = iolist_to_binary(Id),
+    case has_line_break_or_null(Value) of
+        false -> {ok, [<<"id: ">>, Value, <<"\n">>]};
+        true -> {error, invalid_id}
+    end.
 
 -doc "Encode a retry field (reconnection time in milliseconds).".
 -spec retry(non_neg_integer()) -> iolist().
@@ -97,13 +142,28 @@ retry(Ms) when is_integer(Ms), Ms >= 0 ->
 %%%-----------------------------------------------------------------------------
 %% INTERNAL FUNCTIONS
 %%%-----------------------------------------------------------------------------
--spec encode_data_lines(binary()) -> iolist().
-encode_data_lines(Data) ->
-    Lines = binary:split(Data, <<"\n">>, [global]),
-    encode_lines(Lines, []).
+-spec has_line_break(binary()) -> boolean().
+has_line_break(<<C, _/binary>>) when C =:= $\r; C =:= $\n -> true;
+has_line_break(<<_, Rest/binary>>) -> has_line_break(Rest);
+has_line_break(<<>>) -> false.
 
--spec encode_lines([binary()], iolist()) -> iolist().
-encode_lines([Line], Acc) ->
-    lists:reverse([<<"\n\n">>, Line, <<"data: ">> | Acc]);
-encode_lines([Line | Rest], Acc) ->
-    encode_lines(Rest, [<<"\n">>, Line, <<"data: ">> | Acc]).
+-spec has_line_break_or_null(binary()) -> boolean().
+has_line_break_or_null(<<C, _/binary>>) when C =:= $\r; C =:= $\n; C =:= $\0 -> true;
+has_line_break_or_null(<<_, Rest/binary>>) -> has_line_break_or_null(Rest);
+has_line_break_or_null(<<>>) -> false.
+
+-spec line_breaks() -> binary:cp().
+line_breaks() ->
+    case persistent_term:get(?LINE_BREAKS_KEY, undefined) of
+        undefined ->
+            Pattern = binary:compile_pattern(?LINE_BREAKS),
+            ok = persistent_term:put(?LINE_BREAKS_KEY, Pattern),
+            Pattern;
+        Pattern ->
+            Pattern
+    end.
+
+-spec prefix_lines(binary(), iodata()) -> iolist().
+prefix_lines(Prefix, Text) ->
+    Lines = binary:split(iolist_to_binary(Text), line_breaks(), [global]),
+    [[Prefix, Line, <<"\n">>] || Line <- Lines].

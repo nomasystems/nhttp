@@ -82,7 +82,7 @@ HTTP/3 runs over QUIC on a UDP socket. HTTP/1.1 and HTTP/2 run over TCP on their
 - **HTTP/1.1** ([RFC 9112](https://www.rfc-editor.org/rfc/rfc9112)) and **HTTP/2** ([RFC 9113](https://www.rfc-editor.org/rfc/rfc9113)) with automatic protocol selection via TLS ALPN, and HTTP/2 in cleartext with prior knowledge
 - **HTTP/3** over QUIC ([RFC 9114](https://www.rfc-editor.org/rfc/rfc9114)), in-process `nquic` library mode
 - **WebSocket** over HTTP/1.1 ([RFC 6455](https://www.rfc-editor.org/rfc/rfc6455)), HTTP/2 ([RFC 8441](https://www.rfc-editor.org/rfc/rfc8441)), and HTTP/3 ([RFC 9220](https://www.rfc-editor.org/rfc/rfc9220)) with one callback set
-- **Server-Sent Events** helpers ([W3C SSE](https://html.spec.whatwg.org/multipage/server-sent-events.html))
+- **Server-Sent Events** helpers ([WHATWG HTML](https://html.spec.whatwg.org/multipage/server-sent-events.html))
 - **CORS** preflight and response header helpers ([Fetch](https://fetch.spec.whatwg.org/))
 - **PROXY protocol v1/v2** for HAProxy and AWS NLB deployments
 - **SNI** with static lookup table and/or dynamic callback
