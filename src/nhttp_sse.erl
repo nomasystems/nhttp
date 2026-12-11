@@ -63,8 +63,7 @@ SendChunk(nhttp_sse:comment(<<"keepalive">>)).
 %% MACROS
 %%%-----------------------------------------------------------------------------
 -define(LINE_BREAKS, [<<"\r\n">>, <<"\r">>, <<"\n">>]).
--define(EVENT_TYPE_FORBIDDEN, [<<"\r">>, <<"\n">>]).
--define(ID_FORBIDDEN, [<<"\r">>, <<"\n">>, <<0>>]).
+-define(LINE_BREAKS_KEY, '$nhttp_sse_line_breaks').
 
 %%%-----------------------------------------------------------------------------
 %% API
@@ -102,9 +101,9 @@ A CR or LF in `EventType` gives `{error, invalid_event_type}`.
 -spec event(iodata(), iodata()) -> {ok, iolist()} | {error, invalid_event_type}.
 event(EventType, Data) ->
     Type = iolist_to_binary(EventType),
-    case binary:match(Type, ?EVENT_TYPE_FORBIDDEN) of
-        nomatch -> {ok, [<<"event: ">>, Type, <<"\n">>, data(Data)]};
-        {_, _} -> {error, invalid_event_type}
+    case has_line_break(Type) of
+        false -> {ok, [<<"event: ">>, Type, <<"\n">>, data(Data)]};
+        true -> {error, invalid_event_type}
     end.
 
 -doc "Returns the required headers for an SSE response.".
@@ -130,9 +129,9 @@ an ID that contains NULL.
 -spec id(iodata()) -> {ok, iolist()} | {error, invalid_id}.
 id(Id) ->
     Value = iolist_to_binary(Id),
-    case binary:match(Value, ?ID_FORBIDDEN) of
-        nomatch -> {ok, [<<"id: ">>, Value, <<"\n">>]};
-        {_, _} -> {error, invalid_id}
+    case has_line_break_or_null(Value) of
+        false -> {ok, [<<"id: ">>, Value, <<"\n">>]};
+        true -> {error, invalid_id}
     end.
 
 -doc "Encode a retry field (reconnection time in milliseconds).".
@@ -143,7 +142,28 @@ retry(Ms) when is_integer(Ms), Ms >= 0 ->
 %%%-----------------------------------------------------------------------------
 %% INTERNAL FUNCTIONS
 %%%-----------------------------------------------------------------------------
+-spec has_line_break(binary()) -> boolean().
+has_line_break(<<C, _/binary>>) when C =:= $\r; C =:= $\n -> true;
+has_line_break(<<_, Rest/binary>>) -> has_line_break(Rest);
+has_line_break(<<>>) -> false.
+
+-spec has_line_break_or_null(binary()) -> boolean().
+has_line_break_or_null(<<C, _/binary>>) when C =:= $\r; C =:= $\n; C =:= $\0 -> true;
+has_line_break_or_null(<<_, Rest/binary>>) -> has_line_break_or_null(Rest);
+has_line_break_or_null(<<>>) -> false.
+
+-spec line_breaks() -> binary:cp().
+line_breaks() ->
+    case persistent_term:get(?LINE_BREAKS_KEY, undefined) of
+        undefined ->
+            Pattern = binary:compile_pattern(?LINE_BREAKS),
+            ok = persistent_term:put(?LINE_BREAKS_KEY, Pattern),
+            Pattern;
+        Pattern ->
+            Pattern
+    end.
+
 -spec prefix_lines(binary(), iodata()) -> iolist().
 prefix_lines(Prefix, Text) ->
-    Lines = binary:split(iolist_to_binary(Text), ?LINE_BREAKS, [global]),
+    Lines = binary:split(iolist_to_binary(Text), line_breaks(), [global]),
     [[Prefix, Line, <<"\n">>] || Line <- Lines].
