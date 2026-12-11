@@ -778,6 +778,26 @@ apply_h3_request_result(
     nhttp_conn:emit_handler_exception(ReqSpan, Class, Reason),
     reset_stream(State, StreamId, h3_error_to_code(h3_internal_error)).
 
+-spec check_declared_body_size(non_neg_integer() | undefined, nhttp_limits:t()) ->
+    ok | {error, body_too_large}.
+check_declared_body_size(undefined, _Limits) ->
+    ok;
+check_declared_body_size(Length, Limits) ->
+    nhttp_limits:check_body_size(Length, Limits).
+
+-doc """
+Answer a request whose valid `content-length` is above `max_body_size`
+before any body octet arrives. The handler does not see the request.
+""".
+-spec dispatch_declared_body(#state{}, nhttp_lib:stream_id(), nhttp_lib:request()) -> #state{}.
+dispatch_declared_body(#state{limits = Limits} = State, StreamId, #{headers := Headers} = Request) ->
+    case check_declared_body_size(nhttp_msg:extract_content_length(Headers), Limits) of
+        ok ->
+            dispatch_streaming_request_validated(State, StreamId, Request#{body => streaming});
+        {error, body_too_large} ->
+            reject_declared_body(State, StreamId, Request)
+    end.
+
 -spec dispatch_request(#state{}, nhttp_lib:stream_id(), nhttp_lib:request()) -> #state{}.
 dispatch_request(#state{limits = Limits} = State, StreamId, Request) ->
     case nhttp_limits:validate_request(Request, Limits) of
@@ -809,9 +829,7 @@ the conn keeps the stream alive so subsequent DATA / trailer events feed
 dispatch_streaming_request(#state{limits = Limits} = State, StreamId, Request) ->
     case nhttp_limits:validate_request(Request, Limits) of
         ok ->
-            dispatch_streaming_request_validated(
-                State, StreamId, Request#{body => streaming}
-            );
+            dispatch_declared_body(State, StreamId, Request);
         {error, LimitError} ->
             handle_h3_limit_error(State, StreamId, LimitError)
     end.
@@ -871,6 +889,13 @@ maybe_remove_stream_after_terminal(#state{h3_streams = Streams} = State, StreamI
         _ ->
             State#state{h3_streams = maps:remove(StreamId, Streams)}
     end.
+
+-spec reject_declared_body(#state{}, nhttp_lib:stream_id(), nhttp_lib:request()) -> #state{}.
+reject_declared_body(State, StreamId, Request) ->
+    ReqSpan = emit_request_start(State, StreamId, Request),
+    State1 = handle_h3_limit_error(State, StreamId, body_too_large),
+    emit_request_stop(State1, nhttp_limits:error_to_status(body_too_large), ReqSpan),
+    State1.
 
 -spec reset_stream_with_handler(
     #state{}, nhttp_lib:stream_id(), term(), nhttp_h3:h3_error_code()

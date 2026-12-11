@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.0.0] - 2026-12-11
+
 ### Added
 
 - `nhttp_req_multipart`: decode a `multipart/*` request body into part events
@@ -18,6 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Requires nhttp_lib 2.3.0 and nquic 1.3.0
 - HTTP/3: a peer unidirectional stream of an unknown or reserved type gets STOP_SENDING(H3_STREAM_CREATION_ERROR)
 - Breaking: `nhttp_sse:event/2` and `id/1` return `{ok, iolist()} | {error, error()}`
+- HTTP/3: a request with a `content-length` above `max_body_size` gets a 413 and STOP_SENDING(H3_NO_ERROR) at HEADERS, before any body octet. The handler does not see the request
 
 ### Fixed
 

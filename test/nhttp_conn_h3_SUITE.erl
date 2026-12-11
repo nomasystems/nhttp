@@ -55,6 +55,7 @@
     h3_limit_header_too_large/1,
     h3_limit_body_too_large/1,
     h3_limit_body_too_large_stop_sending/1,
+    h3_limit_declared_body_too_large/1,
     h3_compression_gzip/1,
     h3_compression_disabled/1,
     h3_compression_below_threshold/1,
@@ -132,7 +133,8 @@ groups() ->
             h3_limit_uri_too_long,
             h3_limit_header_too_large,
             h3_limit_body_too_large,
-            h3_limit_body_too_large_stop_sending
+            h3_limit_body_too_large_stop_sending,
+            h3_limit_declared_body_too_large
         ]},
         {h3_compression, [sequence], [
             h3_compression_gzip,
@@ -457,6 +459,32 @@ h3_limit_body_too_large_stop_sending(Config) ->
         nquic_ctx_driver:await_stop_sending(QConn, StreamId, ?RESPONSE_TIMEOUT_MS)
     ),
     {ok, 200, _, <<"Hello!">>, _H3_3} = h3_request(QConn, H3_2, <<"GET">>, <<"/hello">>, <<>>),
+    close_h3(QConn).
+
+h3_limit_declared_body_too_large(Config) ->
+    {_, _, Port} = start_h3_server(Config, #{max_body_size => 64}),
+    reregister(h3_conn_pid_receiver),
+    {QConn, H3} = connect_h3(Port),
+    {ok, StreamId, H3_1} = nhttp_h3_test_client:open_request(
+        QConn, H3, <<"POST">>, <<"/conn-pid">>, [{<<"content-length">>, <<"1024">>}], <<>>, nofin
+    ),
+    {ok, 413, _, _, H3_2} =
+        nhttp_h3_test_client:recv_response(QConn, H3_1, StreamId, ?RESPONSE_TIMEOUT_MS),
+    ?assertEqual(
+        {ok, ?H3_NO_ERROR},
+        nquic_ctx_driver:await_stop_sending(QConn, StreamId, ?RESPONSE_TIMEOUT_MS)
+    ),
+    {ok, 200, _, _, _H3_3} = h3_request(QConn, H3_2, <<"GET">>, <<"/conn-pid">>, <<>>),
+    receive
+        {h3_conn_pid, _} -> ok
+    after ?RESPONSE_TIMEOUT_MS ->
+        error(conn_pid_timeout)
+    end,
+    receive
+        {h3_conn_pid, _} -> error(handler_saw_declared_body_too_large)
+    after 0 ->
+        ok
+    end,
     close_h3(QConn).
 
 %%%-----------------------------------------------------------------------------
